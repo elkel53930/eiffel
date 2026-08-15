@@ -12,11 +12,10 @@ detect_maze()    : 撮影画像から、各セルの4辺(N/E/S/W)の壁有無を
   maze_calib/reference_point_picker.py -> maze_calib/compute_homography.py
 
 使い方:
-    python maze_scan.py
+    python maze_scan.py [--preview] [--save-photo PATH] [--image PATH]
 出力:
-    maze_calib/capture_<timestamp>.jpg   撮影した生画像
     maze_calib/walls.json                検出結果
-    maze_calib/walls_preview.jpg         検出結果の可視化
+    maze_calib/walls_preview.jpg         検出結果の可視化(--preview指定時のみ)
     ターミナルにASCIIアートの迷路
 """
 
@@ -58,7 +57,7 @@ def detect_maze(image,
                  output_json=CALIB_DIR / "walls.json",
                  output_preview=CALIB_DIR / "walls_preview.jpg",
                  scale_px_per_cell=150, margin_cells=0.3,
-                 band_frac=0.3, band_thickness_px=8, percentile=50,
+                 band_frac=0.3, band_thickness_px=24, percentile=80,
                  threshold=None):
     """
     迷路画像から壁配置を検出する。imageはファイルパス(str/Path)、またはcapture_photo()が
