@@ -58,37 +58,29 @@ def detect_maze(image,
                  output_preview=CALIB_DIR / "walls_preview.jpg",
                  scale_px_per_cell=150, margin_cells=0.3,
                  band_frac=0.3, band_thickness_px=24, percentile=80,
-                 threshold=None):
+                 threshold=None, balls=None):
     """
     迷路画像から壁配置を検出する。imageはファイルパス(str/Path)、またはcapture_photo()が
     返すようなBGR ndarrayのどちらでもよい。
 
+    balls: detect_balls()が返すリストを渡すと、ASCIIアートとプレビュー画像にボール位置を
+    重ねて表示する(壁検出のロジック自体には一切影響しない。表示だけの合成)。
+
     戻り値: dict(maze_cols, maze_rows, threshold, cells=[
         {col, row, walls:{N,E,S,W}(bool), walls_valid:{N,E,S,W}(bool)}, ...])
     """
-    undistorted = _undistort(image, calib_path)
+    ball_cells = {(b["col"], b["row"]) for b in balls} if balls else set()
+    warped, cols, rows, scale, margin = _undistort_and_warp(
+        image, calib_path, homography_path, scale_px_per_cell, margin_cells)
 
-    H_px_to_grid, cols, rows = _load_homography(homography_path)
-    scale = scale_px_per_cell
-    margin = margin_cells
-    canvas_w = int((cols + 2 * margin) * scale)
-    canvas_h = int((rows + 2 * margin) * scale)
-    H_grid_to_canvas = np.array([
-        [scale, 0, margin * scale],
-        [0, -scale, (rows + margin) * scale],
-        [0, 0, 1],
-    ], dtype=np.float64)
-    H_px_to_canvas = H_grid_to_canvas @ H_px_to_grid
+    def grid_to_canvas_xy(gx, gy):
+        return _grid_to_canvas_xy(gx, gy, rows, scale, margin)
 
-    warped = cv2.warpPerspective(undistorted, H_px_to_canvas, (canvas_w, canvas_h))
+    canvas_h, canvas_w = warped.shape[:2]
     redness = _redness_score(warped)
     # 撮影範囲外(warpPerspectiveが0で埋めた領域)の判定用。赤みスコアは開いた床でも0になるため、
     # 「赤みが0かどうか」ではなく元画像そのものが真っ黒かどうかで見る必要がある。
     coverage = warped.max(axis=2)
-
-    def grid_to_canvas_xy(gx, gy):
-        v = H_grid_to_canvas @ np.array([gx, gy, 1.0])
-        return v[0] / v[2], v[1] / v[2]
 
     inset = (1 - band_frac) / 2.0
     half_t = band_thickness_px // 2
@@ -165,11 +157,48 @@ def detect_maze(image,
         print(f"書き出し: {output_json}")
 
     if output_preview:
-        _save_preview(warped, edges, cols, rows, scale, margin, output_preview)
+        _save_preview(warped, edges, cols, rows, scale, margin, output_preview, ball_cells)
         print(f"プレビュー: {output_preview}")
 
-    _print_ascii(cols, rows, h_wall, v_wall)
+    _print_ascii(cols, rows, h_wall, v_wall, ball_cells)
     return result
+
+
+def detect_balls(image,
+                  calib_path=CALIB_DIR / "camera_intrinsics.yaml",
+                  homography_path=CALIB_DIR / "homography.yaml",
+                  scale_px_per_cell=150, margin_cells=0.3,
+                  yellow_frac_threshold=0.07,
+                  hue_range=(15, 35), sat_min=80, val_min=80):
+    """
+    迷路画像から黄色いボールがあるマスを検出する(壁検出とは独立した処理)。
+    各マスの領域内で黄色画素の割合が yellow_frac_threshold(デフォルト7%)以上なら
+    「ボールあり」と判定する。
+
+    戻り値: [{col, row, yellow_frac}, ...] (ボールありと判定されたマスのリスト)
+    """
+    warped, cols, rows, scale, margin = _undistort_and_warp(
+        image, calib_path, homography_path, scale_px_per_cell, margin_cells)
+
+    hsv = cv2.cvtColor(warped, cv2.COLOR_BGR2HSV)
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    yellow_mask = (
+        (hue >= hue_range[0]) & (hue <= hue_range[1])
+        & (sat >= sat_min) & (val >= val_min)
+    )
+
+    balls = []
+    for row in range(rows):
+        for col in range(cols):
+            x0, y1 = _grid_to_canvas_xy(col, row, rows, scale, margin)
+            x1, y0 = _grid_to_canvas_xy(col + 1, row + 1, rows, scale, margin)
+            x0, x1 = int(round(x0)), int(round(x1))
+            y0, y1 = int(round(y0)), int(round(y1))
+            cell_mask = yellow_mask[y0:y1, x0:x1]
+            frac = float(cell_mask.mean()) if cell_mask.size else 0.0
+            if frac >= yellow_frac_threshold:
+                balls.append({"col": col, "row": row, "yellow_frac": frac})
+    return balls
 
 
 # --- 内部ヘルパー ---
@@ -221,6 +250,32 @@ def _undistort(image, calib_path):
     return cv2.undistort(img, K_scaled, dist, None, new_K)
 
 
+def _undistort_and_warp(image, calib_path, homography_path, scale_px_per_cell, margin_cells):
+    """歪み補正した上で、壁上面平面のホモグラフィを使い俯瞰(グリッド座標系)画像に変換する。
+    戻り値: (warped, cols, rows, scale, margin)"""
+    undistorted = _undistort(image, calib_path)
+    H_px_to_grid, cols, rows = _load_homography(homography_path)
+    scale = scale_px_per_cell
+    margin = margin_cells
+    canvas_w = int((cols + 2 * margin) * scale)
+    canvas_h = int((rows + 2 * margin) * scale)
+    H_grid_to_canvas = np.array([
+        [scale, 0, margin * scale],
+        [0, -scale, (rows + margin) * scale],
+        [0, 0, 1],
+    ], dtype=np.float64)
+    H_px_to_canvas = H_grid_to_canvas @ H_px_to_grid
+    warped = cv2.warpPerspective(undistorted, H_px_to_canvas, (canvas_w, canvas_h))
+    return warped, cols, rows, scale, margin
+
+
+def _grid_to_canvas_xy(gx, gy, rows, scale, margin):
+    """グリッド座標(col,row) -> 俯瞰キャンバスのピクセル座標"""
+    cx = (gx + margin) * scale
+    cy = (rows - gy + margin) * scale
+    return cx, cy
+
+
 def _redness_score(warped):
     """色相が赤に近い画素だけ彩度を残し、それ以外は0にしたスコア画像。
     壁の白い側面はパララックスでROIに映り込むことがあるが、白は無彩色(彩度が低い)なので
@@ -247,7 +302,7 @@ def _auto_threshold(values, min_gap_fraction=0.1):
     return (sv[idx] + sv[idx + 1]) / 2.0
 
 
-def _save_preview(warped, edges, cols, rows, scale, margin, output_path):
+def _save_preview(warped, edges, cols, rows, scale, margin, output_path, ball_cells=()):
     preview = warped.copy()
     for e in edges:
         x0, y0, x1, y1 = e["roi"]
@@ -265,10 +320,14 @@ def _save_preview(warped, edges, cols, rows, scale, margin, output_path):
     for r in range(rows + 1):
         y = int(round((rows - r + margin) * scale))
         cv2.line(preview, (0, y), (preview.shape[1], y), (0, 255, 0), 1)
+    for (bc, br) in ball_cells:
+        cx, cy = _grid_to_canvas_xy(bc + 0.5, br + 0.5, rows, scale, margin)
+        radius = int(scale * 0.3)
+        cv2.circle(preview, (int(round(cx)), int(round(cy))), radius, (0, 255, 255), 3)
     cv2.imwrite(str(output_path), preview)
 
 
-def _print_ascii(cols, rows, h_wall, v_wall):
+def _print_ascii(cols, rows, h_wall, v_wall, ball_cells=()):
     print()
     for r in range(rows - 1, -1, -1):
         top = ""
@@ -278,7 +337,8 @@ def _print_ascii(cols, rows, h_wall, v_wall):
         print(top)
         mid = ""
         for c in range(cols):
-            mid += ("|" if v_wall[(c, r)] else " ") + "   "
+            cell = " ○ " if (c, r) in ball_cells else "   "
+            mid += ("|" if v_wall[(c, r)] else " ") + cell
         mid += "|" if v_wall[(cols, r)] else " "
         print(mid)
     bottom = ""
@@ -303,8 +363,12 @@ def main():
         image = capture_photo(save_path=args.save_photo)
         print("撮影完了" + (f" ({args.save_photo})" if args.save_photo else ""))
 
+    balls = detect_balls(image)
+    if balls:
+        print(f"ボール検出: {balls}")
+
     output_preview = CALIB_DIR / "walls_preview.jpg" if args.preview else None
-    detect_maze(image, output_preview=output_preview)
+    detect_maze(image, output_preview=output_preview, balls=balls)
 
 
 if __name__ == "__main__":
