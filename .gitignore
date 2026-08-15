@@ -216,3 +216,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project-specific: raw calibration/maze photos (large binary, not source)
+maze_calib/images/*.jpg
+maze_calib/images/annotated/*.jpg
