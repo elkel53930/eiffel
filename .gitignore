@@ -220,3 +220,9 @@ __marimo__/
 # Project-specific: raw calibration/maze photos (large binary, not source)
 maze_calib/images/*.jpg
 maze_calib/images/annotated/*.jpg
+maze_calib/undistorted/
+maze_calib/reference_points.json
+maze_calib/homography.yaml
+maze_calib/homography_preview.jpg
+maze_calib/walls.json
+maze_calib/walls_preview.jpg

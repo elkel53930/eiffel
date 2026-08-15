@@ -4,13 +4,16 @@
 Raspberry Pi にディスプレイをつながずに使う前提で、ブラウザ (同一LAN上のPC/スマホ) から
 操作する。指定した点はあとでホモグラフィ(透視変換)を計算するための対応点として使う。
 
-座標系: 6x4マス迷路 (カメラ直下=南西/スタート隅が原点)
-  col: 0..6  (東方向、列の境界線。6マスなので境界線は7本)
-  row: 0..4  (北方向、行の境界線。4マスなので境界線は5本)
+座標系: 東西--colsマス x 南北--rowsマスの迷路 (カメラ直下=南西/スタート隅が原点)
+  col: 0..cols  (東方向=画面右上側)
+  row: 0..rows  (北方向=画面左上側)
   つまり格子交点は (col, row) の組で表される、迷路の中(境界含む)の点。
+  カメラは北東を向いて設置されている。
+  デフォルトは標準的な8x8マイクロマウス迷路(--cols 8 --rows 8)。手元の小さいテスト迷路等
+  サイズが違う場合は --cols/--rows で指定すること。
 
 使い方:
-    python reference_point_picker.py --image /path/to/capture.jpg
+    python reference_point_picker.py --image /path/to/capture.jpg --cols 8 --rows 8
     ブラウザで http://<Piのアドレス>:5002/ を開き、実際に壁の交点が見える場所をクリックして
     col/row を入力しながら点を追加していく。最低4点、できれば8点以上、
     画像内でなるべく広く分散させる(片側に偏らないようにする)のが望ましい。
@@ -43,6 +46,12 @@ def find_default_image() -> Path:
 def index():
     cols = STATE["cols"]
     rows = STATE["rows"]
+    height_mm = STATE["plane_height_mm"]
+    plane_note = (
+        f"壁上面(床から{height_mm}mmの平面)の交点をクリックしてください。柱の頂部の角を狙う。"
+        if height_mm else
+        "床面の交点をクリックしてください。柱が床に接する角を狙う。"
+    )
     return f"""
 <!doctype html>
 <html>
@@ -64,11 +73,13 @@ def index():
 </head>
 <body>
 <h2>基準点(格子交点)指定ツール</h2>
+<div class="panel" style="color:#ff8; font-weight:bold;">{plane_note}</div>
 <div class="panel">
-  迷路サイズ: {cols} x {rows} マス&nbsp;&nbsp;
-  col(東方向, 0〜{cols}): <input id="col" type="number" min="0" max="{cols}" value="0">
-  row(北方向, 0〜{rows}): <input id="row" type="number" min="0" max="{rows}" value="0">
-  <br><small>クリックした画像上の位置に、上の col/row を持つ点を追加します。原点(0,0)はカメラ直下(南西/スタート隅)。</small>
+  迷路サイズ: 東西{cols}マス x 南北{rows}マス&nbsp;&nbsp;
+  col(東方向=画面右上側, 0〜{cols}): <input id="col" type="number" min="0" max="{cols}" value="0">
+  row(北方向=画面左上側, 0〜{rows}): <input id="row" type="number" min="0" max="{rows}" value="0">
+  <br><small>クリックした画像上の位置に、上の col/row を持つ点を追加します。原点(0,0)はカメラ直下(南西/スタート隅)。
+  カメラは北東を向いているので、画面左上方向に進むほど北(row増加)、画面右上方向に進むほど東(col増加)。</small>
 </div>
 <div class="panel">
   <button id="undoBtn">直前を取り消す</button>
@@ -92,6 +103,14 @@ const canvas = document.getElementById('overlay');
 const ctx = canvas.getContext('2d');
 let points = [];
 let scale = 1;
+
+fetch('/load').then(r => r.json()).then(d => {{
+  if (d.points && d.points.length) {{
+    points = d.points;
+    redraw(); renderTable();
+    document.getElementById('status').textContent = `前回保存分を読み込みました (${{points.length}}点)`;
+  }}
+}});
 
 function sizeCanvas() {{
   canvas.width = img.clientWidth;
@@ -185,6 +204,20 @@ def image():
     return send_file(STATE["image_path"])
 
 
+@app.route("/load")
+def load():
+    out_path = STATE["output_path"]
+    if not out_path.exists():
+        return jsonify(points=[])
+    try:
+        data = json.loads(out_path.read_text())
+    except Exception:
+        return jsonify(points=[])
+    if data.get("image") != str(STATE["image_path"]):
+        return jsonify(points=[])
+    return jsonify(points=data.get("points", []))
+
+
 @app.route("/save", methods=["POST"])
 def save():
     data = request.get_json()
@@ -202,6 +235,7 @@ def save():
         "image": str(STATE["image_path"]),
         "maze_cols": cols,
         "maze_rows": rows,
+        "reference_plane_height_mm": STATE["plane_height_mm"],
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "points": points,
     }
@@ -213,19 +247,23 @@ def save():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", default=None, help="対象のマゼ撮影画像パス")
-    ap.add_argument("--cols", type=int, default=6, help="迷路の列数(マス)")
-    ap.add_argument("--rows", type=int, default=4, help="迷路の行数(マス)")
+    ap.add_argument("--cols", type=int, default=8, help="東西方向のマス数")
+    ap.add_argument("--rows", type=int, default=8, help="南北方向のマス数")
     ap.add_argument("--output", default=str(Path(__file__).parent / "reference_points.json"))
     ap.add_argument("--port", type=int, default=5002)
+    ap.add_argument("--plane-height-mm", type=float, default=0,
+                     help="基準点を取る平面の高さ[mm](床=0、壁上面=壁の高さ)")
     args = ap.parse_args()
 
     STATE["image_path"] = Path(args.image) if args.image else find_default_image()
     STATE["cols"] = args.cols
     STATE["rows"] = args.rows
     STATE["output_path"] = Path(args.output)
+    STATE["plane_height_mm"] = args.plane_height_mm
 
     print(f"対象画像: {STATE['image_path']}")
     print(f"迷路サイズ: {args.cols} x {args.rows}")
+    print(f"基準平面の高さ: {args.plane_height_mm}mm")
     print(f"出力先: {STATE['output_path']}")
 
     app.run(host="0.0.0.0", port=args.port, threaded=True)
