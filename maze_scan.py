@@ -38,13 +38,18 @@ def capture_photo(save_path=None):
     from picamera2 import Picamera2
 
     picam2 = Picamera2()
-    # picamera2の "RGB888" は紛らわしいが、実際にはOpenCV(BGR)互換のチャンネル順で返ってくる。
-    # "BGR888" を指定すると逆にR/Bが入れ替わった配列になるので注意。
-    picam2.configure(picam2.create_still_configuration(main={"format": "RGB888"}))
-    picam2.start()
-    time.sleep(1)  # AE/AWBが安定するまで待つ
-    img = picam2.capture_array()
-    picam2.stop()
+    try:
+        # picamera2の "RGB888" は紛らわしいが、実際にはOpenCV(BGR)互換のチャンネル順で返ってくる。
+        # "BGR888" を指定すると逆にR/Bが入れ替わった配列になるので注意。
+        picam2.configure(picam2.create_still_configuration(main={"format": "RGB888"}))
+        picam2.start()
+        time.sleep(1)  # AE/AWBが安定するまで待つ
+        img = picam2.capture_array()
+        picam2.stop()
+    finally:
+        # close()し忘れるとカメラデバイスが解放されず、次にPicamera2()を作った際
+        # "Camera in Configured state trying acquire() requiring state Available" で失敗する。
+        picam2.close()
 
     if save_path is not None:
         cv2.imwrite(str(save_path), img)
@@ -58,7 +63,7 @@ def detect_maze(image,
                  output_preview=CALIB_DIR / "walls_preview.jpg",
                  scale_px_per_cell=150, margin_cells=0.3,
                  band_frac=0.3, band_thickness_px=24, percentile=80,
-                 threshold=None, balls=None):
+                 threshold=None, balls=None, return_preview=False):
     """
     迷路画像から壁配置を検出する。imageはファイルパス(str/Path)、またはcapture_photo()が
     返すようなBGR ndarrayのどちらでもよい。
@@ -66,8 +71,13 @@ def detect_maze(image,
     balls: detect_balls()が返すリストを渡すと、ASCIIアートとプレビュー画像にボール位置を
     重ねて表示する(壁検出のロジック自体には一切影響しない。表示だけの合成)。
 
+    return_preview: Trueの場合、プレビュー画像(BGR ndarray)をファイルに書かず
+    戻り値の "preview_image" に含める(ディスクI/Oなしで連続実行したい用途向け)。
+    output_previewと併用可能(その場合はファイルにも書く)。
+
     戻り値: dict(maze_cols, maze_rows, threshold, cells=[
-        {col, row, walls:{N,E,S,W}(bool), walls_valid:{N,E,S,W}(bool)}, ...])
+        {col, row, walls:{N,E,S,W}(bool), walls_valid:{N,E,S,W}(bool)}, ...],
+        preview_image=ndarray(return_preview指定時のみ))
     """
     ball_cells = {(b["col"], b["row"]) for b in balls} if balls else set()
     warped, cols, rows, scale, margin = _undistort_and_warp(
@@ -156,9 +166,13 @@ def detect_maze(image,
         Path(output_json).write_text(json.dumps(result, ensure_ascii=False, indent=2))
         print(f"書き出し: {output_json}")
 
-    if output_preview:
-        _save_preview(warped, edges, cols, rows, scale, margin, output_preview, ball_cells)
-        print(f"プレビュー: {output_preview}")
+    if output_preview or return_preview:
+        preview_img = _build_preview(warped, edges, cols, rows, scale, margin, ball_cells)
+        if output_preview:
+            cv2.imwrite(str(output_preview), preview_img)
+            print(f"プレビュー: {output_preview}")
+        if return_preview:
+            result["preview_image"] = preview_img
 
     _print_ascii(cols, rows, h_wall, v_wall, ball_cells)
     return result
@@ -302,7 +316,7 @@ def _auto_threshold(values, min_gap_fraction=0.1):
     return (sv[idx] + sv[idx + 1]) / 2.0
 
 
-def _save_preview(warped, edges, cols, rows, scale, margin, output_path, ball_cells=()):
+def _build_preview(warped, edges, cols, rows, scale, margin, ball_cells=()):
     preview = warped.copy()
     for e in edges:
         x0, y0, x1, y1 = e["roi"]
@@ -324,7 +338,7 @@ def _save_preview(warped, edges, cols, rows, scale, margin, output_path, ball_ce
         cx, cy = _grid_to_canvas_xy(bc + 0.5, br + 0.5, rows, scale, margin)
         radius = int(scale * 0.3)
         cv2.circle(preview, (int(round(cx)), int(round(cy))), radius, (0, 255, 255), 3)
-    cv2.imwrite(str(output_path), preview)
+    return preview
 
 
 def _print_ascii(cols, rows, h_wall, v_wall, ball_cells=()):
