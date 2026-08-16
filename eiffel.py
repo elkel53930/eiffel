@@ -7,8 +7,8 @@
      ブラウザ上で確認される。
   2. 「実行する」を選ぶと、撮影 -> 基準点クリック -> 保存、の流れでキャリブレーションを行う。
      「スキップ」を選ぶと、既存の maze_calib/homography.yaml をそのまま使う。
-  3. キャリブレーション完了後(またはスキップ後)、待機なしで可能な限り高速に撮影を繰り返し、
-     迷路の壁配置とボール位置を更新し続ける。最新のプレビュー画像をブラウザでリアルタイムに確認できる。
+  3. キャリブレーション完了後(またはスキップ後)、5FPSで撮影を繰り返し、迷路の壁配置と
+     ボール位置を更新し続ける。最新のプレビュー画像をブラウザでリアルタイムに確認できる。
 
 前提: maze_calib/camera_intrinsics.yaml (カメラ内部パラメータ) が事前に用意されていること。
       (maze_calib/calibrate_camera.py で一度だけ実施する、ハードウェア固有のキャリブレーション)
@@ -21,6 +21,7 @@ import argparse
 import json
 import logging
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -64,6 +65,10 @@ def _jpeg_bytes(img):
     return buf.tobytes()
 
 
+SCAN_FPS = 5
+SCAN_INTERVAL_SEC = 1.0 / SCAN_FPS
+
+
 def _scan_loop():
     # カメラは1回だけ起動して使い回す(毎フレーム開き直すとAE/AWB待ちの1秒がフレームごとに
     # かかってしまう上、以前は close() 忘れでカメラ状態が壊れる不具合もあった)。
@@ -73,6 +78,7 @@ def _scan_loop():
             with STATE_LOCK:
                 if STATE["mode"] != "scanning":
                     return
+            t0 = time.monotonic()
             try:
                 img = picam2.capture_array()
                 # 壁検出とボール検出は独立したロジックだが、俯瞰変換(remap)は同じものを
@@ -95,6 +101,8 @@ def _scan_loop():
             except Exception as e:
                 with STATE_LOCK:
                     STATE["last_error"] = str(e)
+            elapsed = time.monotonic() - t0
+            time.sleep(max(0.0, SCAN_INTERVAL_SEC - elapsed))
     finally:
         picam2.close()
 
@@ -276,17 +284,16 @@ updateTarget();
 """)
 
     # mode == "scanning"
-    return _page("""
+    return _page(f"""
 <div class="panel">
   <img id="preview" src="/preview.jpg" style="max-width:90vw;">
 </div>
 <script>
 const preview = document.getElementById('preview');
-function refresh() {
+function refresh() {{
   preview.src = '/preview.jpg?t=' + Date.now();
-}
-preview.addEventListener('load', refresh);
-preview.addEventListener('error', refresh);
+}}
+setInterval(refresh, {int(SCAN_INTERVAL_SEC * 1000)});
 refresh();
 </script>
 """)
