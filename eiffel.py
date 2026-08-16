@@ -50,6 +50,7 @@ STATE = {
     "cols": 8,
     "rows": 8,
     "calib_jpeg": None,       # ブラウザ表示用(基準点クリック対象の歪み補正済み画像)
+    "calib_candidates": [],   # 自動検出した交点候補(クリックのスナップ支援用)
     "latest_preview_jpeg": None,
     "latest_result": None,    # detect_maze()の結果(preview_imageを除いたもの)
     "latest_balls": [],
@@ -171,11 +172,15 @@ def index():
 
     if mode == "calibrate":
         seq_json = json.dumps(CALIBRATION_POINTS)
+        with STATE_LOCK:
+            candidates_json = json.dumps(STATE["calib_candidates"])
         return _page(f"""
 <div class="panel" style="color:#ff8; font-weight:bold;">
   壁上面(床から{PLANE_HEIGHT_MM}mmの平面)の交点を、下に表示される順番通りにクリックしてください。
   柱の頂部の角を狙う。原点(0,0)はカメラ直下(南西/スタート隅)。カメラは北東を向いているので、
   画面左上方向に進むほど北(row増加)、画面右上方向に進むほど東(col増加)。
+  画像上の薄い緑の点は自動検出した交点候補で、その近くをクリックすると自動的にスナップする
+  (どの点がどのcol/rowかまでは自動判定できないため、順番の指定は引き続き必要)。
 </div>
 <div class="panel">
   <span id="target" style="font-size:1.3em; font-weight:bold;"></span>
@@ -195,11 +200,22 @@ def index():
 </table>
 <script>
 const sequence = {seq_json};
+const candidates = {candidates_json};
+const SNAP_RADIUS_PX = 40;  // 元画像解像度でのスナップ半径
 const img = document.getElementById('img');
 const canvas = document.getElementById('overlay');
 const ctx = canvas.getContext('2d');
 let points = [];
 let scale = 1;
+
+function nearestCandidate(px, py) {{
+  let best = null, bestDist = SNAP_RADIUS_PX;
+  for (const [cx, cy] of candidates) {{
+    const d = Math.hypot(cx - px, cy - py);
+    if (d < bestDist) {{ bestDist = d; best = [cx, cy]; }}
+  }}
+  return best;
+}}
 
 function sizeCanvas() {{
   canvas.width = img.clientWidth;
@@ -227,6 +243,12 @@ function updateTarget() {{
 function redraw() {{
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.font = '16px sans-serif';
+  candidates.forEach(([cx, cy]) => {{
+    ctx.beginPath();
+    ctx.arc(cx / scale, cy / scale, 3, 0, 2 * Math.PI);
+    ctx.fillStyle = 'rgba(80,255,80,0.6)';
+    ctx.fill();
+  }});
   points.forEach(p => {{
     const dx = p.px / scale;
     const dy = p.py / scale;
@@ -258,8 +280,11 @@ canvas.addEventListener('click', (ev) => {{
   const rect = canvas.getBoundingClientRect();
   const dx = ev.clientX - rect.left;
   const dy = ev.clientY - rect.top;
+  let px = dx * scale, py = dy * scale;
+  const snapped = nearestCandidate(px, py);
+  if (snapped) {{ px = snapped[0]; py = snapped[1]; }}
   const [col, row] = sequence[points.length];
-  points.push({{ px: Math.round(dx * scale), py: Math.round(dy * scale), col: col, row: row }});
+  points.push({{ px: Math.round(px), py: Math.round(py), col: col, row: row }});
   redraw(); renderTable(); updateTarget();
 }});
 
@@ -305,8 +330,12 @@ def calibration_start():
     undistorted = maze_scan._undistort(img, INTRINSICS_PATH)
     CALIB_IMAGE_PATH.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(CALIB_IMAGE_PATH), undistorted)
+    # 壁上面の交点/継ぎ目らしき点を自動検出しておき、クリック位置のスナップ支援に使う
+    # (どの点がどのcol/rowかは自動判定できないため、ラベル付けは引き続き人間が行う)。
+    candidates = maze_scan.detect_corner_candidates(undistorted)
     with STATE_LOCK:
         STATE["calib_jpeg"] = _jpeg_bytes(undistorted)
+        STATE["calib_candidates"] = candidates
         STATE["mode"] = "calibrate"
     return redirect("/")
 

@@ -249,6 +249,56 @@ def detect_balls(image,
     return balls
 
 
+def detect_corner_candidates(image, redness_threshold=80, max_corners=500,
+                              min_distance=30, quality_level=0.01, block_size=15,
+                              min_component_area_frac=0.05):
+    """
+    歪み補正済みのカメラ画像から、壁上面の赤テープの交点/継ぎ目らしき点の候補を検出する。
+
+    キャリブレーションの基準点クリックを支援するためのもの。マズのレイアウトによって
+    壁継ぎ目の間隔が必ずしも1マス単位とは限らないため、どの候補がどの(col,row)かは
+    自動判定できない(=人間がクリックで指定する)が、クリック位置をこの候補点に
+    スナップさせることで、クリックの精度(ピクセル単位で正確に交点を狙う手間)を
+    大きく減らせる。
+
+    imageはファイルパス、またはBGR ndarrayのどちらでもよい(warp_image()前の、
+    カメラ視点のままの画像を渡すこと)。
+
+    戻り値: [(x, y), ...] 候補点のピクセル座標のリスト
+    """
+    if isinstance(image, (str, Path)):
+        img = cv2.imread(str(image))
+        if img is None:
+            raise SystemExit(f"画像を読み込めません: {image}")
+    else:
+        img = image
+
+    redness = _redness_score(img)
+    mask = (redness > redness_threshold).astype(np.uint8) * 255
+    # 赤テープの細長い構造だけを残し、畳の質感やチェッカーボードなどの小さな赤み誤検出を除去する。
+    open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel)
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
+
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if n <= 1:
+        return []
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    biggest = areas.max()
+    # 迷路の壁テープ網は連結成分がいくつかに分かれることがあるので、最大成分だけでなく
+    # それに近い大きさの成分もまとめて残す(畳やチェッカーボードなどの小さな塊は捨てる)。
+    keep_labels = [i + 1 for i, a in enumerate(areas) if a > biggest * min_component_area_frac]
+    clean_mask = np.isin(labels, keep_labels).astype(np.uint8) * 255
+
+    corners = cv2.goodFeaturesToTrack(
+        clean_mask, maxCorners=max_corners, qualityLevel=quality_level,
+        minDistance=min_distance, blockSize=block_size)
+    if corners is None:
+        return []
+    return [(float(x), float(y)) for x, y in corners.reshape(-1, 2)]
+
+
 # --- 内部ヘルパー ---
 
 # YAML読み込みとremapマップの構築はどちらもそこそこ重く、かつ毎フレーム同じ内容になるので、
