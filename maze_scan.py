@@ -21,6 +21,7 @@ detect_maze()    : 撮影画像から、各セルの4辺(N/E/S/W)の壁有無を
 
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 
@@ -249,54 +250,139 @@ def detect_balls(image,
     return balls
 
 
-def detect_corner_candidates(image, redness_threshold=80, max_corners=500,
-                              min_distance=30, quality_level=0.01, block_size=15,
-                              min_component_area_frac=0.05):
+def detect_boundary_joint_candidates(image, redness_threshold=80,
+                                      west_angle_range=(30, 80), south_angle_range=(100, 150)):
     """
-    歪み補正済みのカメラ画像から、壁上面の赤テープの交点/継ぎ目らしき点の候補を検出する。
+    歪み補正済みのカメラ画像から、西側(col=0)・南側(row=0)の境界壁に沿った、壁材の継ぎ目/交点
+    らしき点を自動検出する。標準的なマイクロマウス迷路は外周を壁で完全に囲むルールなので、
+    この2つの境界壁はマズの内部レイアウトに関係なく必ず存在する(=どんな迷路でも使える)。
 
-    キャリブレーションの基準点クリックを支援するためのもの。マズのレイアウトによって
-    壁継ぎ目の間隔が必ずしも1マス単位とは限らないため、どの候補がどの(col,row)かは
-    自動判定できない(=人間がクリックで指定する)が、クリック位置をこの候補点に
-    スナップさせることで、クリックの精度(ピクセル単位で正確に交点を狙う手間)を
-    大きく減らせる。
+    内部壁の交点をgoodFeaturesToTrackで拾う旧方式は、迷路全体で数百点ヒットしてしまい
+    (畳の質感やチェッカーボードなど無関係な場所も含む)クリック支援として使いにくかった。
+    こちらは境界壁2本"だけ"を狙って探すため候補点が少なく、また継ぎ目の彩度低下が
+    弱い(テープに切れ目が薄くしか出ない)場合でも、しきい値ではなく彩度・明度の
+    変化量(エッジ)を見て検出するため拾いやすい。
+
+    どの候補がどの(col,row)かまでは自動判定しない(壁材が1マスごとに継ぎ目を持つとは
+    限らず、継ぎ目の本数を数えるだけではマスの番号を保証できないため)。クリック位置を
+    この候補点にスナップさせる用途を想定している。
 
     imageはファイルパス、またはBGR ndarrayのどちらでもよい(warp_image()前の、
     カメラ視点のままの画像を渡すこと)。
 
-    戻り値: [(x, y), ...] 候補点のピクセル座標のリスト
+    戻り値: [(x, y), ...] 西側・南側の壁に沿った候補点のピクセル座標のリスト
     """
+    from scipy.signal import find_peaks
+
     if isinstance(image, (str, Path)):
         img = cv2.imread(str(image))
         if img is None:
             raise SystemExit(f"画像を読み込めません: {image}")
     else:
         img = image
+    h, w = img.shape[:2]
 
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    sat = hsv[:, :, 1].astype(np.float32)
+    val = hsv[:, :, 2].astype(np.float32)
     redness = _redness_score(img)
     mask = (redness > redness_threshold).astype(np.uint8) * 255
-    # 赤テープの細長い構造だけを残し、畳の質感やチェッカーボードなどの小さな赤み誤検出を除去する。
-    open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel)
-    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
 
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    if n <= 1:
+    ys, xs = np.nonzero(redness > redness_threshold)
+    red_pts = np.stack([xs, ys], axis=1).astype(np.float64)
+    if len(red_pts) < 50:
         return []
-    areas = stats[1:, cv2.CC_STAT_AREA]
-    biggest = areas.max()
-    # 迷路の壁テープ網は連結成分がいくつかに分かれることがあるので、最大成分だけでなく
-    # それに近い大きさの成分もまとめて残す(畳やチェッカーボードなどの小さな塊は捨てる)。
-    keep_labels = [i + 1 for i, a in enumerate(areas) if a > biggest * min_component_area_frac]
-    clean_mask = np.isin(labels, keep_labels).astype(np.uint8) * 255
 
-    corners = cv2.goodFeaturesToTrack(
-        clean_mask, maxCorners=max_corners, qualityLevel=quality_level,
-        minDistance=min_distance, blockSize=block_size)
-    if corners is None:
-        return []
-    return [(float(x), float(y)) for x, y in corners.reshape(-1, 2)]
+    # HoughLinesPは重いので西/南の探索で使い回す。角度はここでは大まかな種(シード)を
+    # 拾えれば十分で、後段のrefine_line()でサブピクセル精度に精密化するため、
+    # 角度分解能を細かくする必要はない(粗くする方が大幅に速い)。
+    hough_lines = cv2.HoughLinesP(mask, 1, np.pi / 90, threshold=150, minLineLength=200, maxLineGap=40)
+
+    def find_seed_segment(angle_range):
+        if hough_lines is None:
+            return None
+        best = None
+        for x1, y1, x2, y2 in hough_lines[:, 0]:
+            length = math.hypot(x2 - x1, y2 - y1)
+            angle = math.degrees(math.atan2(y2 - y1, x2 - x1)) % 180
+            if angle_range[0] <= angle <= angle_range[1] and (best is None or length > best[0]):
+                best = (length, (float(x1), float(y1)), (float(x2), float(y2)))
+        return best
+
+    def refine_line(seed_p1, seed_p2, band=25):
+        p1 = np.array(seed_p1); p2 = np.array(seed_p2)
+        d = p2 - p1
+        d = d / np.linalg.norm(d)
+        n = np.array([-d[1], d[0]])
+        rel = red_pts - p1
+        seed_len = np.linalg.norm(p2 - p1)
+        sel = (np.abs(rel @ n) < band) & (-seed_len * 0.5 < rel @ d) & (rel @ d < seed_len * 1.5)
+        sub = red_pts[sel]
+        if len(sub) < 20:
+            return None
+        vx, vy, x0, y0 = cv2.fitLine(sub.astype(np.float32), cv2.DIST_L2, 0, 0.01, 0.01).flatten()
+        d2 = np.array([vx, vy]); d2 = d2 / np.linalg.norm(d2)
+        if np.dot(d2, d) < 0:
+            d2 = -d2
+        p0 = np.array([x0, y0])
+        # カメラに近いほど画像下方(yが大きい)になるので、そちらから離れる向き(t増加)を正とする
+        t_sub = (sub - p0) @ d2
+        if np.corrcoef(t_sub, sub[:, 1])[0, 1] > 0:
+            d2 = -d2
+        # 継ぎ目探索用に、この直線付近にある全ての赤画素から実際の可視範囲(t)を求め直す
+        # (seed探索時の限定的なウィンドウに縛られないようにする)
+        n2 = np.array([-d2[1], d2[0]])
+        near = np.abs((red_pts - p0) @ n2) < band
+        t_full = (red_pts[near] - p0) @ d2
+        return p0, d2, t_full
+
+    def smooth(x, k):
+        return np.convolve(x, np.ones(k) / k, mode="same")
+
+    def joints_along_line(p0, d, tmin, tmax, step=2, band=15):
+        n = np.array([-d[1], d[0]])
+        ts = np.arange(tmin, tmax, step)
+        offsets = np.arange(-band, band + 1, 2)
+        # (len(ts), len(offsets)) 格子の座標を一括計算してベクトル化する(1点ずつのPythonループは遅い)
+        centers = p0[np.newaxis, :] + np.outer(ts, d)
+        sample_pts = centers[:, np.newaxis, :] + np.outer(offsets, n)[np.newaxis, :, :]
+        xs_i = np.clip(sample_pts[:, :, 0].round().astype(int), 0, w - 1)
+        ys_i = np.clip(sample_pts[:, :, 1].round().astype(int), 0, h - 1)
+        sat_prof = sat[ys_i, xs_i].mean(axis=1)
+        val_prof = val[ys_i, xs_i].mean(axis=1)
+        dens_prof = (redness[ys_i, xs_i] > redness_threshold - 30).mean(axis=1)
+
+        dens_s = smooth(dens_prof, 21)
+        valid = np.nonzero(dens_s > 0.5)[0]
+        if len(valid) == 0:
+            return []
+        i0, i1 = valid[0], valid[-1] + 1
+        sat_v = smooth(sat_prof[i0:i1], 7)
+        val_v = smooth(val_prof[i0:i1], 7)
+        grad = smooth(np.abs(np.gradient(sat_v)) + np.abs(np.gradient(val_v)), 5)
+        peaks, _ = find_peaks(grad, height=5, distance=40 // step, prominence=3)
+
+        result = []
+        border = 10
+        for pk in peaks:
+            xy = p0 + d * ts[i0:i1][pk]
+            if border <= xy[0] <= w - border and border <= xy[1] <= h - border:
+                result.append((float(xy[0]), float(xy[1])))
+        return result
+
+    candidates = []
+    for angle_range in (west_angle_range, south_angle_range):
+        seed = find_seed_segment(angle_range)
+        if seed is None:
+            continue
+        refined = refine_line(seed[1], seed[2])
+        if refined is None:
+            continue
+        p0, d, t_full = refined
+        candidates.extend(joints_along_line(p0, d, t_full.min() - 20, t_full.max() + 20))
+    return candidates
 
 
 # --- 内部ヘルパー ---

@@ -38,9 +38,11 @@ REFERENCE_POINTS_PATH = CALIB_DIR / "reference_points.json"
 CALIB_IMAGE_PATH = CALIB_DIR / "undistorted" / "eiffel_calib.jpg"
 PLANE_HEIGHT_MM = 50  # 壁上面平面(壁の高さ)で基準点を取る
 
-# キャリブレーションでクリックする基準点(col, row)の順序。カメラ直下の(0,0)角は写らないため除外し、
-# カメラから見えやすい近傍(南西寄り)の交点だけを使う。
-CALIBRATION_POINTS = [(0, 2), (0, 4), (2, 0), (2, 2), (2, 4), (4, 0), (4, 2), (4, 4)]
+# キャリブレーションでクリックする基準点(col, row)の順序。西側(col=0)と南側(row=0)の
+# 境界壁上の点だけを使う。標準的なマイクロマウス迷路は外周を壁で完全に囲むルールなので、
+# この2辺は内部の迷路レイアウトに関係なく必ず存在し、自動検出(detect_boundary_joint_candidates)
+# のスナップ対象にもなる。カメラ直下の(0,0)角は写らないため除外。
+CALIBRATION_POINTS = [(0, 2), (0, 3), (0, 4), (2, 0), (3, 0), (4, 0)]
 
 app = Flask(__name__)
 
@@ -330,9 +332,9 @@ def calibration_start():
     undistorted = maze_scan._undistort(img, INTRINSICS_PATH)
     CALIB_IMAGE_PATH.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(CALIB_IMAGE_PATH), undistorted)
-    # 壁上面の交点/継ぎ目らしき点を自動検出しておき、クリック位置のスナップ支援に使う
+    # 西側/南側の境界壁に沿った継ぎ目らしき点を自動検出しておき、クリック位置のスナップ支援に使う
     # (どの点がどのcol/rowかは自動判定できないため、ラベル付けは引き続き人間が行う)。
-    candidates = maze_scan.detect_corner_candidates(undistorted)
+    candidates = maze_scan.detect_boundary_joint_candidates(undistorted)
     with STATE_LOCK:
         STATE["calib_jpeg"] = _jpeg_bytes(undistorted)
         STATE["calib_candidates"] = candidates
