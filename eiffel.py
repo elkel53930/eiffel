@@ -7,8 +7,8 @@
      ブラウザ上で確認される。
   2. 「実行する」を選ぶと、撮影 -> 基準点クリック -> 保存、の流れでキャリブレーションを行う。
      「スキップ」を選ぶと、既存の maze_calib/homography.yaml をそのまま使う。
-  3. キャリブレーション完了後(またはスキップ後)、1秒おきに撮影して迷路の壁配置とボール位置を
-     更新し続ける。最新のプレビュー画像と検出結果をブラウザでリアルタイムに確認できる。
+  3. キャリブレーション完了後(またはスキップ後)、待機なしで可能な限り高速に撮影を繰り返し、
+     迷路の壁配置とボール位置を更新し続ける。最新のプレビュー画像をブラウザでリアルタイムに確認できる。
 
 前提: maze_calib/camera_intrinsics.yaml (カメラ内部パラメータ) が事前に用意されていること。
       (maze_calib/calibrate_camera.py で一度だけ実施する、ハードウェア固有のキャリブレーション)
@@ -19,6 +19,7 @@
 
 import argparse
 import json
+import logging
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -64,28 +65,38 @@ def _jpeg_bytes(img):
 
 
 def _scan_loop():
-    cols, rows = STATE["cols"], STATE["rows"]
-    while True:
-        with STATE_LOCK:
-            if STATE["mode"] != "scanning":
-                return
-        try:
-            img = maze_scan.capture_photo()
-            balls = maze_scan.detect_balls(img, calib_path=INTRINSICS_PATH,
-                                            homography_path=HOMOGRAPHY_PATH)
-            result = maze_scan.detect_maze(
-                img, calib_path=INTRINSICS_PATH, homography_path=HOMOGRAPHY_PATH,
-                output_json=None, output_preview=None, return_preview=True, balls=balls)
-            preview_jpeg = _jpeg_bytes(result.pop("preview_image"))
+    # カメラは1回だけ起動して使い回す(毎フレーム開き直すとAE/AWB待ちの1秒がフレームごとに
+    # かかってしまう上、以前は close() 忘れでカメラ状態が壊れる不具合もあった)。
+    picam2 = maze_scan.open_camera()
+    try:
+        while True:
             with STATE_LOCK:
-                STATE["latest_result"] = result
-                STATE["latest_balls"] = balls
-                STATE["latest_preview_jpeg"] = preview_jpeg
-                STATE["last_update"] = datetime.now().isoformat(timespec="seconds")
-                STATE["last_error"] = None
-        except Exception as e:
-            with STATE_LOCK:
-                STATE["last_error"] = str(e)
+                if STATE["mode"] != "scanning":
+                    return
+            try:
+                img = picam2.capture_array()
+                # 壁検出とボール検出は独立したロジックだが、俯瞰変換(remap)は同じものを
+                # 使い回せるので1回だけ計算する。
+                warped_data = maze_scan.warp_image(img, INTRINSICS_PATH, HOMOGRAPHY_PATH)
+                balls = maze_scan.detect_balls(img, calib_path=INTRINSICS_PATH,
+                                                homography_path=HOMOGRAPHY_PATH,
+                                                warped_data=warped_data)
+                result = maze_scan.detect_maze(
+                    img, calib_path=INTRINSICS_PATH, homography_path=HOMOGRAPHY_PATH,
+                    output_json=None, output_preview=None, return_preview=True, balls=balls,
+                    warped_data=warped_data, verbose=False)
+                preview_jpeg = _jpeg_bytes(result.pop("preview_image"))
+                with STATE_LOCK:
+                    STATE["latest_result"] = result
+                    STATE["latest_balls"] = balls
+                    STATE["latest_preview_jpeg"] = preview_jpeg
+                    STATE["last_update"] = datetime.now().isoformat(timespec="seconds")
+                    STATE["last_error"] = None
+            except Exception as e:
+                with STATE_LOCK:
+                    STATE["last_error"] = str(e)
+    finally:
+        picam2.close()
 
 
 def _start_scanning():
@@ -392,6 +403,9 @@ def main():
 
     print(f"迷路サイズ: {args.cols} x {args.rows}")
     print(f"http://<このRaspberry Piのアドレス>:{args.port}/ をブラウザで開いてください。")
+    # スキャン中はブラウザがプレビュー画像を待機なしで連続取得するため、リクエストごとの
+    # アクセスログが大量に出て高速化の妨げになる。アクセスログだけ抑制する。
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)
     app.run(host="0.0.0.0", port=args.port, threaded=True)
 
 

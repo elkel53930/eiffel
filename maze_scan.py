@@ -30,22 +30,33 @@ import numpy as np
 CALIB_DIR = Path(__file__).parent / "maze_calib"
 
 
-def capture_photo(save_path=None):
+def open_camera():
     """
-    カメラで迷路をフル解像度で撮影し、画像(BGR ndarray)を返す。
-    save_pathを指定した場合はファイルにも保存する(省略時はファイルに触れない)。
+    カメラを起動し、AE/AWBが安定するまで待った状態のPicamera2インスタンスを返す。
+    連続撮影する場合はこれを1回だけ呼び、以降は picam2.capture_array() を直接呼ぶことで
+    毎回のカメラ起動オーバーヘッド(約1秒の待機を含む)を避けられる。
+    呼び出し側で使い終わったら picam2.close() すること。
     """
     from picamera2 import Picamera2
 
     picam2 = Picamera2()
+    # picamera2の "RGB888" は紛らわしいが、実際にはOpenCV(BGR)互換のチャンネル順で返ってくる。
+    # "BGR888" を指定すると逆にR/Bが入れ替わった配列になるので注意。
+    picam2.configure(picam2.create_still_configuration(main={"format": "RGB888"}))
+    picam2.start()
+    time.sleep(1)  # AE/AWBが安定するまで待つ
+    return picam2
+
+
+def capture_photo(save_path=None):
+    """
+    カメラで迷路をフル解像度で撮影し、画像(BGR ndarray)を返す。
+    save_pathを指定した場合はファイルにも保存する(省略時はファイルに触れない)。
+    単発撮影用。連続撮影する場合は open_camera() を使うこと。
+    """
+    picam2 = open_camera()
     try:
-        # picamera2の "RGB888" は紛らわしいが、実際にはOpenCV(BGR)互換のチャンネル順で返ってくる。
-        # "BGR888" を指定すると逆にR/Bが入れ替わった配列になるので注意。
-        picam2.configure(picam2.create_still_configuration(main={"format": "RGB888"}))
-        picam2.start()
-        time.sleep(1)  # AE/AWBが安定するまで待つ
         img = picam2.capture_array()
-        picam2.stop()
     finally:
         # close()し忘れるとカメラデバイスが解放されず、次にPicamera2()を作った際
         # "Camera in Configured state trying acquire() requiring state Available" で失敗する。
@@ -63,7 +74,8 @@ def detect_maze(image,
                  output_preview=CALIB_DIR / "walls_preview.jpg",
                  scale_px_per_cell=150, margin_cells=0.3,
                  band_frac=0.3, band_thickness_px=24, percentile=80,
-                 threshold=None, balls=None, return_preview=False):
+                 threshold=None, balls=None, return_preview=False, warped_data=None,
+                 verbose=True):
     """
     迷路画像から壁配置を検出する。imageはファイルパス(str/Path)、またはcapture_photo()が
     返すようなBGR ndarrayのどちらでもよい。
@@ -75,13 +87,24 @@ def detect_maze(image,
     戻り値の "preview_image" に含める(ディスクI/Oなしで連続実行したい用途向け)。
     output_previewと併用可能(その場合はファイルにも書く)。
 
+    warped_data: warp_image()の戻り値(warped, cols, rows, scale, margin)を渡すと、
+    内部での再計算をスキップする。同じ画像に対してdetect_balls()とdetect_maze()の
+    両方を呼ぶ場合、warp_image()を1回だけ呼んで使い回すと画像1枚あたりのremap回数を
+    半分にできる(壁検出とボール検出のロジック自体は独立のまま)。
+
+    verbose: Falseにすると、エッジ数/しきい値/ASCIIアートなどのprint出力を抑制する
+    (高フレームレートで連続実行する用途では、毎フレームの標準出力自体がボトルネックになるため)。
+
     戻り値: dict(maze_cols, maze_rows, threshold, cells=[
         {col, row, walls:{N,E,S,W}(bool), walls_valid:{N,E,S,W}(bool)}, ...],
         preview_image=ndarray(return_preview指定時のみ))
     """
     ball_cells = {(b["col"], b["row"]) for b in balls} if balls else set()
-    warped, cols, rows, scale, margin = _undistort_and_warp(
-        image, calib_path, homography_path, scale_px_per_cell, margin_cells)
+    if warped_data is not None:
+        warped, cols, rows, scale, margin = warped_data
+    else:
+        warped, cols, rows, scale, margin = warp_image(
+            image, calib_path, homography_path, scale_px_per_cell, margin_cells)
 
     def grid_to_canvas_xy(gx, gy):
         return _grid_to_canvas_xy(gx, gy, rows, scale, margin)
@@ -133,12 +156,13 @@ def detect_maze(image,
     for e in edges:
         e["wall"] = bool(e["valid"] and e["intensity"] > threshold)
 
-    print(f"エッジ数: {len(edges)}  しきい値: {threshold:.1f} "
-          f"(赤みスコア範囲 {intensities.min():.1f}〜{intensities.max():.1f})")
-    if invalid_edges:
-        print(f"警告: {len(invalid_edges)}件のエッジが撮影範囲外(判定不能、壁なし扱い)です:")
-        for e in invalid_edges:
-            print(f"  {e['kind']} col={e['col']} row={e['row']}")
+    if verbose:
+        print(f"エッジ数: {len(edges)}  しきい値: {threshold:.1f} "
+              f"(赤みスコア範囲 {intensities.min():.1f}〜{intensities.max():.1f})")
+        if invalid_edges:
+            print(f"警告: {len(invalid_edges)}件のエッジが撮影範囲外(判定不能、壁なし扱い)です:")
+            for e in invalid_edges:
+                print(f"  {e['kind']} col={e['col']} row={e['row']}")
 
     h_wall = {(e["col"], e["row"]): e["wall"] for e in edges if e["kind"] == "h"}
     v_wall = {(e["col"], e["row"]): e["wall"] for e in edges if e["kind"] == "v"}
@@ -164,17 +188,20 @@ def detect_maze(image,
 
     if output_json:
         Path(output_json).write_text(json.dumps(result, ensure_ascii=False, indent=2))
-        print(f"書き出し: {output_json}")
+        if verbose:
+            print(f"書き出し: {output_json}")
 
     if output_preview or return_preview:
         preview_img = _build_preview(warped, edges, cols, rows, scale, margin, ball_cells)
         if output_preview:
             cv2.imwrite(str(output_preview), preview_img)
-            print(f"プレビュー: {output_preview}")
+            if verbose:
+                print(f"プレビュー: {output_preview}")
         if return_preview:
             result["preview_image"] = preview_img
 
-    _print_ascii(cols, rows, h_wall, v_wall, ball_cells)
+    if verbose:
+        _print_ascii(cols, rows, h_wall, v_wall, ball_cells)
     return result
 
 
@@ -183,16 +210,23 @@ def detect_balls(image,
                   homography_path=CALIB_DIR / "homography.yaml",
                   scale_px_per_cell=150, margin_cells=0.3,
                   yellow_frac_threshold=0.07,
-                  hue_range=(15, 35), sat_min=80, val_min=80):
+                  hue_range=(15, 35), sat_min=80, val_min=80,
+                  warped_data=None):
     """
     迷路画像から黄色いボールがあるマスを検出する(壁検出とは独立した処理)。
     各マスの領域内で黄色画素の割合が yellow_frac_threshold(デフォルト7%)以上なら
     「ボールあり」と判定する。
 
+    warped_data: warp_image()の戻り値を渡すと内部での再計算をスキップする
+    (detect_maze()と同じ画像を処理する際に使い回すため)。
+
     戻り値: [{col, row, yellow_frac}, ...] (ボールありと判定されたマスのリスト)
     """
-    warped, cols, rows, scale, margin = _undistort_and_warp(
-        image, calib_path, homography_path, scale_px_per_cell, margin_cells)
+    if warped_data is not None:
+        warped, cols, rows, scale, margin = warped_data
+    else:
+        warped, cols, rows, scale, margin = warp_image(
+            image, calib_path, homography_path, scale_px_per_cell, margin_cells)
 
     hsv = cv2.cvtColor(warped, cv2.COLOR_BGR2HSV)
     hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
@@ -217,23 +251,47 @@ def detect_balls(image,
 
 # --- 内部ヘルパー ---
 
+# YAML読み込みとremapマップの構築はどちらもそこそこ重く、かつ毎フレーム同じ内容になるので、
+# (パス, mtime, ...)をキーにキャッシュする。キャリブレーションをやり直してファイルの
+# mtimeが変われば自動的に再構築される。
+_CALIB_CACHE = {}
+_HOMOGRAPHY_CACHE = {}
+_MAP_CACHE = {}
+
+
 def _load_calib(path):
+    path = Path(path)
+    mtime = path.stat().st_mtime
+    key = str(path)
+    cached = _CALIB_CACHE.get(key)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
     fs = cv2.FileStorage(str(path), cv2.FILE_STORAGE_READ)
     calib_w = int(fs.getNode("image_width").real())
     calib_h = int(fs.getNode("image_height").real())
     K = fs.getNode("camera_matrix").mat()
     dist = fs.getNode("dist_coeffs").mat()
     fs.release()
-    return calib_w, calib_h, K, dist
+    result = (calib_w, calib_h, K, dist)
+    _CALIB_CACHE[key] = (mtime, result)
+    return result
 
 
 def _load_homography(path):
+    path = Path(path)
+    mtime = path.stat().st_mtime
+    key = str(path)
+    cached = _HOMOGRAPHY_CACHE.get(key)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
     fs = cv2.FileStorage(str(path), cv2.FILE_STORAGE_READ)
     H_px_to_grid = fs.getNode("H_pixel_to_grid").mat()
     cols = int(fs.getNode("maze_cols").real())
     rows = int(fs.getNode("maze_rows").real())
     fs.release()
-    return H_px_to_grid, cols, rows
+    result = (H_px_to_grid, cols, rows)
+    _HOMOGRAPHY_CACHE[key] = (mtime, result)
+    return result
 
 
 def _undistort(image, calib_path):
@@ -264,22 +322,79 @@ def _undistort(image, calib_path):
     return cv2.undistort(img, K_scaled, dist, None, new_K)
 
 
-def _undistort_and_warp(image, calib_path, homography_path, scale_px_per_cell, margin_cells):
-    """歪み補正した上で、壁上面平面のホモグラフィを使い俯瞰(グリッド座標系)画像に変換する。
-    戻り値: (warped, cols, rows, scale, margin)"""
-    undistorted = _undistort(image, calib_path)
+def _build_combined_maps(calib_path, homography_path, w, h, scale_px_per_cell, margin_cells):
+    """歪み補正 + 壁上面平面ホモグラフィを1回のremapで適用できる合成マップを作る。
+    (元画像の各出力先ピクセルが、歪んだ入力画像のどこをサンプルすればよいかのmapx/mapy)"""
+    calib_w, calib_h, K, dist = _load_calib(calib_path)
+    if abs(calib_w / calib_h - w / h) > 0.01:
+        raise SystemExit(
+            f"キャリブレーション画像({calib_w}x{calib_h})と対象画像({w}x{h})でアスペクト比が異なります。"
+        )
+    scale = w / calib_w
+    K_scaled = K.copy()
+    K_scaled[0, 0] *= scale
+    K_scaled[1, 1] *= scale
+    K_scaled[0, 2] *= scale
+    K_scaled[1, 2] *= scale
+    new_K, _ = cv2.getOptimalNewCameraMatrix(K_scaled, dist, (w, h), 0, (w, h))
+    undist_mapx, undist_mapy = cv2.initUndistortRectifyMap(
+        K_scaled, dist, None, new_K, (w, h), cv2.CV_32FC1)
+
     H_px_to_grid, cols, rows = _load_homography(homography_path)
-    scale = scale_px_per_cell
-    margin = margin_cells
-    canvas_w = int((cols + 2 * margin) * scale)
-    canvas_h = int((rows + 2 * margin) * scale)
+    canvas_w = int((cols + 2 * margin_cells) * scale_px_per_cell)
+    canvas_h = int((rows + 2 * margin_cells) * scale_px_per_cell)
     H_grid_to_canvas = np.array([
-        [scale, 0, margin * scale],
-        [0, -scale, (rows + margin) * scale],
+        [scale_px_per_cell, 0, margin_cells * scale_px_per_cell],
+        [0, -scale_px_per_cell, (rows + margin_cells) * scale_px_per_cell],
         [0, 0, 1],
     ], dtype=np.float64)
     H_px_to_canvas = H_grid_to_canvas @ H_px_to_grid
-    warped = cv2.warpPerspective(undistorted, H_px_to_canvas, (canvas_w, canvas_h))
+    H_canvas_to_px = np.linalg.inv(H_px_to_canvas)
+
+    # 出力キャンバスの各ピクセル座標 -> (歪み補正後画像上の)座標 に変換
+    xs, ys = np.meshgrid(np.arange(canvas_w, dtype=np.float32), np.arange(canvas_h, dtype=np.float32))
+    canvas_pts = np.stack([xs, ys], axis=-1).reshape(-1, 1, 2)
+    undist_pts = cv2.perspectiveTransform(canvas_pts, H_canvas_to_px).reshape(canvas_h, canvas_w, 2)
+    ux = undist_pts[..., 0].astype(np.float32)
+    uy = undist_pts[..., 1].astype(np.float32)
+
+    # 歪み補正マップ自体をさらにそのux,uyでサンプルし、「キャンバス座標 -> 元の歪んだ画像座標」の
+    # 合成マップにする。これで実際のフレームに対するremapは1回で済む。
+    final_mapx = cv2.remap(undist_mapx, ux, uy, interpolation=cv2.INTER_LINEAR,
+                            borderMode=cv2.BORDER_CONSTANT, borderValue=-1)
+    final_mapy = cv2.remap(undist_mapy, ux, uy, interpolation=cv2.INTER_LINEAR,
+                            borderMode=cv2.BORDER_CONSTANT, borderValue=-1)
+    return final_mapx, final_mapy, cols, rows, scale_px_per_cell, margin_cells
+
+
+def warp_image(image, calib_path, homography_path, scale_px_per_cell=150, margin_cells=0.3):
+    """歪み補正 + 壁上面平面のホモグラフィで俯瞰(グリッド座標系)画像に変換する。
+    imageはファイルパス、またはBGR ndarrayのどちらでもよい。
+    合成remapマップは(パス, mtime, 画像サイズ, scale/margin)ごとにキャッシュされ、
+    同一条件での2回目以降の呼び出しはremap1回で完了する。
+    戻り値: (warped, cols, rows, scale, margin)"""
+    if isinstance(image, (str, Path)):
+        img = cv2.imread(str(image))
+        if img is None:
+            raise SystemExit(f"画像を読み込めません: {image}")
+    else:
+        img = image
+    h, w = img.shape[:2]
+
+    calib_path = Path(calib_path)
+    homography_path = Path(homography_path)
+    key = (str(calib_path), calib_path.stat().st_mtime,
+           str(homography_path), homography_path.stat().st_mtime,
+           w, h, scale_px_per_cell, margin_cells)
+    cached = _MAP_CACHE.get(key)
+    if cached is None:
+        cached = _build_combined_maps(
+            calib_path, homography_path, w, h, scale_px_per_cell, margin_cells)
+        _MAP_CACHE.clear()  # 別条件のキャッシュを溜め込まない(通常は同一条件で回り続ける)
+        _MAP_CACHE[key] = cached
+
+    final_mapx, final_mapy, cols, rows, scale, margin = cached
+    warped = cv2.remap(img, final_mapx, final_mapy, interpolation=cv2.INTER_LINEAR)
     return warped, cols, rows, scale, margin
 
 
