@@ -520,19 +520,16 @@ def index():
     if mode == "calibrate":
         seq_json = json.dumps(CONFIG["calibration"]["points"])
         plane_height_mm = CONFIG["calibration"]["plane_height_mm"]
-        # col_direction=-1(東西反転設置)のユニットは、南壁沿い(col増加方向)が
-        # 画面奥"右"ではなく奥"左"に見える(1号機と左右が入れ替わる)。実機で確認済み。
-        if CONFIG["grid"]["col_direction"] == 1:
-            axis_hint = "画面左上方向に進むほどrow増加、画面右上方向に進むほどcol増加(自機のローカル座標系)。"
-        else:
-            axis_hint = (
-                "画面右上方向に進むほどrow増加、画面左上方向に進むほどcol増加(自機のローカル座標系)。"
-                "※東西反転設置(grid.col_direction=-1)のため、1号機と画面上の左右が入れ替わっています。")
+        # 画面上の左右で説明すると、設置向きが変わるユニットごとに逆になり取り違えやすい
+        # (実機で誤クリックが発生した)。壁の名前で直接指示する(南壁は1号機/2号機とも
+        # 迷路全体の南端で共通、これをrow=0・col可変の基準とする)。
         return _page(f"""
 <div class="panel" style="color:#ff8; font-weight:bold;">
   壁上面(床から{plane_height_mm}mmの平面)の交点を、下に表示される順番通りにクリックしてください。
   柱の頂部の角を狙う。原点(0,0)は自機のカメラ直下(自機から見た迷路の手前隅)。
-  {axis_hint}
+  <u>南壁(迷路全体の南端。1号機・2号機で共通の壁)</u>沿いにcolが増加し(row=0固定)、
+  もう一方の壁(自機だけの外周壁)沿いにrowが増加します(col=0固定)。画面上の左右ではなく、
+  実際にどちらが南壁かで判断してください。
   ※2台構成の場合、このcol/rowは自機だけのローカル座標であり、eiffel.yamlのgrid設定で
   グローバル座標に変換される。
 </div>
