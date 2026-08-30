@@ -7,14 +7,17 @@
      ブラウザ上で確認される。
   2. 「実行する」を選ぶと、撮影 -> 基準点クリック -> 保存、の流れでキャリブレーションを行う。
      「スキップ」を選ぶと、既存の maze_calib/homography.yaml をそのまま使う。
-  3. キャリブレーション完了後(またはスキップ後)、5FPSで撮影を繰り返し、迷路の壁配置と
+  3. キャリブレーション完了後(またはスキップ後)、設定したFPSで撮影を繰り返し、迷路の壁配置と
      ボール位置を更新し続ける。最新のプレビュー画像をブラウザでリアルタイムに確認できる。
 
 前提: maze_calib/camera_intrinsics.yaml (カメラ内部パラメータ) が事前に用意されていること。
       (maze_calib/calibrate_camera.py で一度だけ実施する、ハードウェア固有のキャリブレーション)
 
 使い方:
-    python eiffel.py [--port 5000] [--cols 8] [--rows 8]
+    python eiffel.py [--config eiffel.yaml]
+
+ポート番号・迷路サイズ・キャリブレーションの基準点といった起動時の設定は、すべて
+設定ファイル(既定では同じディレクトリの eiffel.yaml)で指定する。
 """
 
 import argparse
@@ -27,6 +30,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import yaml
 from flask import Flask, jsonify, request, Response, redirect
 
 import maze_scan
@@ -36,11 +40,133 @@ INTRINSICS_PATH = CALIB_DIR / "camera_intrinsics.yaml"
 HOMOGRAPHY_PATH = CALIB_DIR / "homography.yaml"
 REFERENCE_POINTS_PATH = CALIB_DIR / "reference_points.json"
 CALIB_IMAGE_PATH = CALIB_DIR / "undistorted" / "eiffel_calib.jpg"
-PLANE_HEIGHT_MM = 50  # 壁上面平面(壁の高さ)で基準点を取る
 
-# キャリブレーションでクリックする基準点(col, row)の順序。カメラ直下の(0,0)角は写らないため除外し、
-# カメラから見えやすい近傍(南西寄り)の交点だけを使う。
-CALIBRATION_POINTS = [(0, 2), (0, 4), (2, 0), (2, 2), (2, 4), (4, 0), (4, 2), (4, 4)]
+DEFAULT_CONFIG_PATH = Path(__file__).parent / "eiffel.yaml"
+
+# 設定ファイルに書かれなかった項目に使う既定値。load_config() がこの上に
+# 設定ファイルの内容を重ねる(セクション単位ではなくキー単位でマージする)。
+DEFAULT_CONFIG = {
+    "server": {"host": "0.0.0.0", "port": 5000},
+    "maze": {"cols": 8, "rows": 8},
+    "scan": {"fps": 5},
+    "calibration": {
+        "plane_height_mm": 50,  # 壁上面平面(壁の高さ)で基準点を取る
+        # カメラ直下の(0,0)角は写らないため除外し、カメラから見えやすい
+        # 近傍(南西寄り)の交点だけを使う。
+        "points": [[0, 2], [0, 4], [2, 0], [2, 2], [2, 4], [4, 0], [4, 2], [4, 4]],
+    },
+}
+
+# 実際に使う設定。main() が load_config() の結果で置き換える。
+CONFIG = DEFAULT_CONFIG
+
+
+class ConfigError(Exception):
+    """設定ファイルの内容が不正なときに送出する。"""
+
+
+def _require_int(value, name, minimum=None, maximum=None):
+    # bool は int のサブクラスなので、true/false を数値として通してしまわないよう弾く。
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"{name} は整数で指定してください: {value!r}")
+    if minimum is not None and value < minimum:
+        raise ConfigError(f"{name} は {minimum} 以上で指定してください: {value}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{name} は {maximum} 以下で指定してください: {value}")
+    return value
+
+
+def _require_number(value, name, minimum=None):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{name} は数値で指定してください: {value!r}")
+    if minimum is not None and value < minimum:
+        raise ConfigError(f"{name} は {minimum} 以上で指定してください: {value}")
+    return value
+
+
+def _validate_points(points, cols, rows):
+    """
+    キャリブレーションの基準点を検証し、[[col, row], ...] に正規化して返す。
+    基準点はマスの角(格子の交点)なので、値の範囲はマス数と同じではなく 0〜cols / 0〜rows。
+    """
+    if not isinstance(points, list) or not points:
+        raise ConfigError("calibration.points は1点以上のリストで指定してください")
+    # ホモグラフィ(cv2.findHomography)の計算には最低4点必要。
+    if len(points) < 4:
+        raise ConfigError(f"calibration.points は4点以上必要です(現在 {len(points)} 点)")
+
+    normalized = []
+    for i, p in enumerate(points):
+        where = f"calibration.points[{i}]"
+        if not isinstance(p, (list, tuple)) or len(p) != 2:
+            raise ConfigError(f"{where} は [col, row] の2要素で指定してください: {p!r}")
+        col = _require_int(p[0], f"{where} の col", minimum=0, maximum=cols)
+        row = _require_int(p[1], f"{where} の row", minimum=0, maximum=rows)
+        normalized.append([col, row])
+
+    duplicates = {tuple(p) for p in normalized if normalized.count(p) > 1}
+    if duplicates:
+        dup_text = ", ".join(f"({c}, {r})" for c, r in sorted(duplicates))
+        raise ConfigError(f"calibration.points に重複した点があります: {dup_text}")
+
+    # 全点が同一直線上にあるとホモグラフィが求まらない。撮影・クリックまで進んでから
+    # 失敗すると手戻りが大きいので、起動時に弾いておく。
+    xs = {c for c, _ in normalized}
+    ys = {r for _, r in normalized}
+    if len(xs) < 2 or len(ys) < 2:
+        raise ConfigError("calibration.points が一直線に並んでいます。"
+                          "同一直線上にない点を4点以上指定してください")
+    return normalized
+
+
+def load_config(path):
+    """設定ファイルを読んで既定値にマージし、検証済みの設定dictを返す。"""
+    path = Path(path)
+    if not path.exists():
+        raise ConfigError(f"設定ファイルが見つかりません: {path}")
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as e:
+        raise ConfigError(f"設定ファイルのYAMLを解析できません: {path}\n{e}") from e
+    # 中身が空のファイルは safe_load が None を返す。全項目を既定値で補う。
+    if loaded is None:
+        loaded = {}
+    if not isinstance(loaded, dict):
+        raise ConfigError(f"設定ファイルのトップレベルはマッピングである必要があります: {path}")
+
+    config = {}
+    for section, defaults in DEFAULT_CONFIG.items():
+        given = loaded.get(section, {})
+        if given is None:
+            given = {}
+        if not isinstance(given, dict):
+            raise ConfigError(f"{section} はマッピングである必要があります: {given!r}")
+        unknown = set(given) - set(defaults)
+        if unknown:
+            raise ConfigError(f"{section} に未知のキーがあります: {', '.join(sorted(unknown))}")
+        config[section] = {**defaults, **given}
+
+    unknown_sections = set(loaded) - set(DEFAULT_CONFIG)
+    if unknown_sections:
+        raise ConfigError(f"未知のセクションがあります: {', '.join(sorted(unknown_sections))}")
+
+    host = config["server"]["host"]
+    if not isinstance(host, str) or not host:
+        raise ConfigError(f"server.host は文字列で指定してください: {host!r}")
+    _require_int(config["server"]["port"], "server.port", minimum=1, maximum=65535)
+    cols = _require_int(config["maze"]["cols"], "maze.cols", minimum=1)
+    rows = _require_int(config["maze"]["rows"], "maze.rows", minimum=1)
+    _require_number(config["scan"]["fps"], "scan.fps", minimum=0.1)
+    _require_number(config["calibration"]["plane_height_mm"],
+                    "calibration.plane_height_mm", minimum=0)
+    config["calibration"]["points"] = _validate_points(
+        config["calibration"]["points"], cols, rows)
+    return config
+
+
+def _scan_interval_sec():
+    return 1.0 / CONFIG["scan"]["fps"]
+
 
 app = Flask(__name__)
 
@@ -65,14 +191,11 @@ def _jpeg_bytes(img):
     return buf.tobytes()
 
 
-SCAN_FPS = 5
-SCAN_INTERVAL_SEC = 1.0 / SCAN_FPS
-
-
 def _scan_loop():
     # カメラは1回だけ起動して使い回す(毎フレーム開き直すとAE/AWB待ちの1秒がフレームごとに
     # かかってしまう上、以前は close() 忘れでカメラ状態が壊れる不具合もあった)。
     picam2 = maze_scan.open_camera()
+    interval_sec = _scan_interval_sec()
     try:
         while True:
             with STATE_LOCK:
@@ -102,7 +225,7 @@ def _scan_loop():
                 with STATE_LOCK:
                     STATE["last_error"] = str(e)
             elapsed = time.monotonic() - t0
-            time.sleep(max(0.0, SCAN_INTERVAL_SEC - elapsed))
+            time.sleep(max(0.0, interval_sec - elapsed))
     finally:
         picam2.close()
 
@@ -170,10 +293,11 @@ def index():
 """)
 
     if mode == "calibrate":
-        seq_json = json.dumps(CALIBRATION_POINTS)
+        seq_json = json.dumps(CONFIG["calibration"]["points"])
+        plane_height_mm = CONFIG["calibration"]["plane_height_mm"]
         return _page(f"""
 <div class="panel" style="color:#ff8; font-weight:bold;">
-  壁上面(床から{PLANE_HEIGHT_MM}mmの平面)の交点を、下に表示される順番通りにクリックしてください。
+  壁上面(床から{plane_height_mm}mmの平面)の交点を、下に表示される順番通りにクリックしてください。
   柱の頂部の角を狙う。原点(0,0)はカメラ直下(南西/スタート隅)。カメラは北東を向いているので、
   画面左上方向に進むほど北(row増加)、画面右上方向に進むほど東(col増加)。
 </div>
@@ -293,7 +417,7 @@ const preview = document.getElementById('preview');
 function refresh() {{
   preview.src = '/preview.jpg?t=' + Date.now();
 }}
-setInterval(refresh, {int(SCAN_INTERVAL_SEC * 1000)});
+setInterval(refresh, {int(_scan_interval_sec() * 1000)});
 refresh();
 </script>
 """)
@@ -334,10 +458,12 @@ def calibration_save():
     data = request.get_json()
     points = data.get("points", [])
     cols, rows = STATE["cols"], STATE["rows"]
+    expected_points = CONFIG["calibration"]["points"]
+    plane_height_mm = CONFIG["calibration"]["plane_height_mm"]
 
-    if len(points) != len(CALIBRATION_POINTS):
-        return jsonify(ok=False, error=f"点の数が正しくありません({len(points)}/{len(CALIBRATION_POINTS)})")
-    for p, (c, r) in zip(points, CALIBRATION_POINTS):
+    if len(points) != len(expected_points):
+        return jsonify(ok=False, error=f"点の数が正しくありません({len(points)}/{len(expected_points)})")
+    for p, (c, r) in zip(points, expected_points):
         if p["col"] != c or p["row"] != r:
             return jsonify(ok=False, error=f"点の順序が想定と異なります: {p}")
 
@@ -345,7 +471,7 @@ def calibration_save():
         "image": str(CALIB_IMAGE_PATH),
         "maze_cols": cols,
         "maze_rows": rows,
-        "reference_plane_height_mm": PLANE_HEIGHT_MM,
+        "reference_plane_height_mm": plane_height_mm,
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "points": points,
     }, ensure_ascii=False, indent=2))
@@ -364,7 +490,7 @@ def calibration_save():
     fs.write("H_grid_to_pixel", H_grid_to_px)
     fs.write("maze_cols", cols)
     fs.write("maze_rows", rows)
-    fs.write("reference_plane_height_mm", PLANE_HEIGHT_MM)
+    fs.write("reference_plane_height_mm", plane_height_mm)
     fs.write("source_image", str(CALIB_IMAGE_PATH))
     fs.write("mean_reproj_error_grid_units", float(errs.mean()))
     fs.write("max_reproj_error_grid_units", float(errs.max()))
@@ -399,21 +525,35 @@ def status_json():
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=5000)
-    ap.add_argument("--cols", type=int, default=8, help="東西方向のマス数")
-    ap.add_argument("--rows", type=int, default=8, help="南北方向のマス数")
+    global CONFIG
+
+    ap = argparse.ArgumentParser(
+        description="迷路スキャナのWebサーバ。設定はすべて設定ファイルで指定する。")
+    ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH,
+                    help=f"設定ファイルのパス (既定: {DEFAULT_CONFIG_PATH})")
     args = ap.parse_args()
 
-    STATE["cols"] = args.cols
-    STATE["rows"] = args.rows
+    try:
+        CONFIG = load_config(args.config)
+    except ConfigError as e:
+        # 設定の誤りはサーバを立ち上げる前に、原因が分かる形で止める。
+        ap.exit(2, f"設定エラー: {e}\n")
 
-    print(f"迷路サイズ: {args.cols} x {args.rows}")
-    print(f"http://<このRaspberry Piのアドレス>:{args.port}/ をブラウザで開いてください。")
+    cols, rows = CONFIG["maze"]["cols"], CONFIG["maze"]["rows"]
+    host, port = CONFIG["server"]["host"], CONFIG["server"]["port"]
+    STATE["cols"] = cols
+    STATE["rows"] = rows
+
+    print(f"設定ファイル: {args.config}")
+    print(f"迷路サイズ: {cols} x {rows}")
+    print(f"スキャン: {CONFIG['scan']['fps']} FPS  "
+          f"基準点: {len(CONFIG['calibration']['points'])}点 "
+          f"(高さ {CONFIG['calibration']['plane_height_mm']}mm)")
+    print(f"http://<このRaspberry Piのアドレス>:{port}/ をブラウザで開いてください。")
     # スキャン中はブラウザがプレビュー画像を待機なしで連続取得するため、リクエストごとの
     # アクセスログが大量に出て高速化の妨げになる。アクセスログだけ抑制する。
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
-    app.run(host="0.0.0.0", port=args.port, threaded=True)
+    app.run(host=host, port=port, threaded=True)
 
 
 if __name__ == "__main__":
