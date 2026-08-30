@@ -1,7 +1,11 @@
-# eiffel.py の設定ファイル。
+# eiffel.py の設定ファイル(1号機用)。
 # 起動時のオプションはすべてここで指定する:
 #     python eiffel.py [--config eiffel.yaml]
 # 記載を省略した項目は eiffel.py 内の既定値が使われる。
+#
+# これは2号機と2台1組で運用する構成の例(1号機側)。2号機側の例は
+# eiffel_2.yaml を参照。1台だけで運用する場合は network.role を
+# standalone に変更する(またはnetwork/gridセクションごと削除してよい)。
 
 server:
   # 待ち受けアドレス。既定の 0.0.0.0 なら同一LAN上のPC/スマホから接続できる。
@@ -41,3 +45,18 @@ calibration:
     - [8, 0]
     - [8, 4]
     - [7, 7]
+
+network:
+  # 1号機: 迷路の南西に南西→北東向きで設置し、2号機の結果を集約してブラウザに表示する。
+  role: primary
+  # 1号機と2号機で同じ値にすること(2号機がこの値でzeroconfから1号機を探す)。
+  service_type: "_eiffel._tcp.local."
+
+grid:
+  # 全体の迷路サイズ。1号機のmaze.cols x rows(西半分, col 0〜7)+
+  # 2号機のmaze.cols x rows(東半分, col 8〜15)の合計。
+  global_cols: 16
+  global_rows: 8
+  # 1号機のローカルcol(0〜7)はそのままグローバルcolになる(反転なし)。
+  col_origin: 0
+  col_direction: 1

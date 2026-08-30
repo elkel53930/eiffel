@@ -10,19 +10,29 @@
   3. キャリブレーション完了後(またはスキップ後)、設定したFPSで撮影を繰り返し、迷路の壁配置と
      ボール位置を更新し続ける。最新のプレビュー画像をブラウザでリアルタイムに確認できる。
 
+2台構成(1号機/2号機):
+  Eiffelは2台1組で運用できる。1号機は迷路の南西に南西→北東向きで配置され(0,0)〜(7,7)を、
+  2号機は迷路の南東に南東→北西向きで配置され(8,0)〜(15,7)を担当する、といった構成を
+  network/grid セクションで設定する(network.role: primary/secondary、grid: 自機のローカル
+  座標がグローバル座標のどこに対応するか)。2台はzeroconf(mDNS)で互いを見つけ、2号機は
+  検出結果をHTTPで1号機に送信し、1号機がグローバル座標に統合してブラウザに表示する。
+  1台だけで運用する場合は network.role: standalone (既定) のままでよい。
+  role: primary/secondary を使う場合は pip install zeroconf が必要。
+
 前提: maze_calib/camera_intrinsics.yaml (カメラ内部パラメータ) が事前に用意されていること。
       (maze_calib/calibrate_camera.py で一度だけ実施する、ハードウェア固有のキャリブレーション)
 
 使い方:
     python eiffel.py [--config eiffel.yaml]
 
-ポート番号・迷路サイズ・キャリブレーションの基準点といった起動時の設定は、すべて
-設定ファイル(既定では同じディレクトリの eiffel.yaml)で指定する。
+ポート番号・迷路サイズ・キャリブレーションの基準点・2台構成の役割といった起動時の設定は、
+すべて設定ファイル(既定では同じディレクトリの eiffel.yaml)で指定する。
 """
 
 import argparse
 import json
 import logging
+import socket
 import threading
 import time
 from datetime import datetime
@@ -33,6 +43,7 @@ import numpy as np
 import yaml
 from flask import Flask, jsonify, request, Response, redirect
 
+import eiffel_net
 import maze_scan
 
 CALIB_DIR = maze_scan.CALIB_DIR
@@ -54,6 +65,21 @@ DEFAULT_CONFIG = {
         # カメラ直下の(0,0)角は写らないため除外し、カメラから見えやすい
         # 近傍(南西寄り)の交点だけを使う。
         "points": [[0, 2], [0, 4], [2, 0], [2, 2], [2, 4], [4, 0], [4, 2], [4, 4]],
+    },
+    "network": {
+        # standalone: 1台だけで運用する(既定)。primary: 1号機として2号機の結果を集約して表示する。
+        # secondary: 2号機として自分の検出結果を1号機に送信する。
+        "role": "standalone",
+        # 1号機と2号機は同じ値にすること。2号機が1号機をzeroconfで探す際の目印になる。
+        "service_type": "_eiffel._tcp.local.",
+    },
+    "grid": {
+        # 複数台構成のとき、自機のローカル座標(col, row)がグローバル(全体)座標の
+        # どこに対応するかを表す。standalone時は無視される(自機のmaze設定がそのまま使われる)。
+        "global_cols": 8,
+        "global_rows": 8,
+        "col_origin": 0,     # ローカルcol=0が対応するグローバルcol
+        "col_direction": 1,  # 1: ローカルcol増加=グローバルcol増加。-1: 東西反転(E/Wの壁も入れ替える)
     },
 }
 
@@ -119,6 +145,48 @@ def _validate_points(points, cols, rows):
     return normalized
 
 
+def _validate_network(value):
+    role = value["role"]
+    if role not in ("standalone", "primary", "secondary"):
+        raise ConfigError(
+            f"network.role は standalone/primary/secondary のいずれかで指定してください: {role!r}")
+    service_type = value["service_type"]
+    if not isinstance(service_type, str) or not service_type:
+        raise ConfigError(f"network.service_type は文字列で指定してください: {service_type!r}")
+    return role
+
+
+def _validate_grid(value, maze_cols, maze_rows, role):
+    """
+    grid設定を検証する。standalone以外では、自機のローカルmaze(cols x rows)全体が
+    グローバルグリッド(global_cols x global_rows)の範囲に収まっている必要がある。
+    行方向の分割は未対応(1号機/2号機とも同じ南側の行から始まる前提)なので、
+    global_rows は maze.rows と一致していなければならない。
+    """
+    global_cols = _require_int(value["global_cols"], "grid.global_cols", minimum=1)
+    global_rows = _require_int(value["global_rows"], "grid.global_rows", minimum=1)
+    direction = value["col_direction"]
+    if direction not in (1, -1):
+        raise ConfigError(f"grid.col_direction は 1 か -1 で指定してください: {direction!r}")
+    col_origin = _require_int(value["col_origin"], "grid.col_origin",
+                              minimum=0, maximum=global_cols - 1)
+
+    if role != "standalone":
+        if global_rows != maze_rows:
+            raise ConfigError(
+                "grid.global_rows は maze.rows と同じ値にしてください(行方向の分割には"
+                f"未対応です): grid.global_rows={global_rows}, maze.rows={maze_rows}")
+        far_col = col_origin + direction * (maze_cols - 1)
+        if not (0 <= far_col < global_cols):
+            raise ConfigError(
+                f"grid.col_origin({col_origin})/col_direction({direction}) だと、"
+                f"maze.cols={maze_cols}分のローカル列がgrid.global_cols={global_cols}の"
+                "範囲をはみ出します")
+
+    return {"global_cols": global_cols, "global_rows": global_rows,
+            "col_origin": col_origin, "col_direction": direction}
+
+
 def load_config(path):
     """設定ファイルを読んで既定値にマージし、検証済みの設定dictを返す。"""
     path = Path(path)
@@ -161,6 +229,8 @@ def load_config(path):
                     "calibration.plane_height_mm", minimum=0)
     config["calibration"]["points"] = _validate_points(
         config["calibration"]["points"], cols, rows)
+    role = _validate_network(config["network"])
+    config["grid"] = _validate_grid(config["grid"], cols, rows, role)
     return config
 
 
@@ -177,10 +247,17 @@ STATE = {
     "rows": 8,
     "calib_jpeg": None,       # ブラウザ表示用(基準点クリック対象の歪み補正済み画像)
     "latest_preview_jpeg": None,
-    "latest_result": None,    # detect_maze()の結果(preview_imageを除いたもの)
-    "latest_balls": [],
+    "latest_result": None,    # detect_maze()の結果(preview_imageを除いたもの、ローカル座標)
+    "latest_balls": [],       # ローカル座標
+    "latest_result_global": None,  # 自機分をグローバル座標に変換したもの(cellsのみ)
+    "latest_balls_global": [],
     "last_update": None,
     "last_error": None,
+    # --- network.role: primary のときだけ使う(2号機から届いた最新データ) ---
+    "peer": {"cells": None, "balls": [], "last_update": None},
+    # --- network.role: secondary のときだけ使う(zeroconfで見つけた1号機のアドレス) ---
+    "peer_addr": None,
+    "peer_send_error": None,
 }
 
 
@@ -189,6 +266,119 @@ def _jpeg_bytes(img):
     if not ok:
         raise RuntimeError("JPEGエンコードに失敗しました")
     return buf.tobytes()
+
+
+def _to_global(cells, balls, grid_cfg):
+    """
+    ローカル座標(col, row)の検出結果を、grid設定に従ってグローバル座標に変換する。
+    col_direction=-1(東西反転設置、2号機を想定)のときは、列の反転に合わせてE/Wの
+    壁ラベルも入れ替える(自機からみて東の壁が、グローバルで見ると西の壁になるため)。
+    行(N/S)は反転させない(1号機/2号機とも迷路の南側から北向きに置かれる前提)。
+    """
+    origin = grid_cfg["col_origin"]
+    direction = grid_cfg["col_direction"]
+    flip = direction == -1
+
+    def to_gcol(local_col):
+        return origin + direction * local_col
+
+    global_cells = []
+    for cell in cells:
+        walls = cell["walls"]
+        walls_valid = cell["walls_valid"]
+        if flip:
+            walls = {"N": walls["N"], "S": walls["S"], "E": walls["W"], "W": walls["E"]}
+            walls_valid = {"N": walls_valid["N"], "S": walls_valid["S"],
+                           "E": walls_valid["W"], "W": walls_valid["E"]}
+        global_cells.append({"col": to_gcol(cell["col"]), "row": cell["row"],
+                              "walls": walls, "walls_valid": walls_valid})
+
+    global_balls = [{"col": to_gcol(b["col"]), "row": b["row"], "yellow_frac": b["yellow_frac"]}
+                     for b in balls]
+    return global_cells, global_balls
+
+
+def _combined_result():
+    """
+    network.role: primary 用。自機(グローバル変換済み)と2号機から届いたデータを
+    (col, row)で合成し、grid.global_cols x global_rows全体のcells/ballsを返す。
+    どちらからも届いていないマスは「未検出」として壁なし/walls_valid全falseで埋める。
+    """
+    grid_cfg = CONFIG["grid"]
+    gcols, grows = grid_cfg["global_cols"], grid_cfg["global_rows"]
+    with STATE_LOCK:
+        own = STATE["latest_result_global"]
+        own_cells = own["cells"] if own else []
+        own_balls = list(STATE["latest_balls_global"])
+        peer = STATE["peer"]
+        peer_cells = peer["cells"] or []
+        peer_balls = list(peer["balls"] or [])
+        peer_last_update = peer["last_update"]
+
+    cell_map = {(c["col"], c["row"]): c for c in own_cells}
+    for c in peer_cells:
+        cell_map[(c["col"], c["row"])] = c
+
+    empty_walls = {"N": False, "E": False, "S": False, "W": False}
+    cells = []
+    for r in range(grows):
+        for c in range(gcols):
+            cell = cell_map.get((c, r))
+            if cell is None:
+                cell = {"col": c, "row": r, "walls": dict(empty_walls),
+                         "walls_valid": dict(empty_walls)}
+            cells.append(cell)
+
+    return {"maze_cols": gcols, "maze_rows": grows, "cells": cells,
+            "balls": own_balls + peer_balls, "peer_last_update": peer_last_update}
+
+
+def _build_schematic(combined, scale_px=60, margin_px=24):
+    """
+    combined(グローバル座標のcells/balls)から、実写画像に依らない模式図を描く。
+    1号機/2号機それぞれのカメラ映像を幾何学的に正確につなぎ合わせるのは難しい
+    (校正誤差・設置誤差が積み重なる)ため、統合結果はグリッド線と壁の有無だけを
+    描いた模式図として表示する。
+    """
+    cols, rows = combined["maze_cols"], combined["maze_rows"]
+    w = cols * scale_px + margin_px * 2
+    h = rows * scale_px + margin_px * 2
+    img = np.full((h, w, 3), 34, dtype=np.uint8)
+    cell_map = {(c["col"], c["row"]): c for c in combined["cells"]}
+    ball_cells = {(b["col"], b["row"]) for b in combined["balls"]}
+
+    def xy(gx, gy):
+        return int(round(margin_px + gx * scale_px)), int(round(margin_px + (rows - gy) * scale_px))
+
+    wall_th = max(2, scale_px // 12)
+    for c in range(cols + 1):
+        x, _ = xy(c, 0)
+        cv2.line(img, (x, margin_px), (x, h - margin_px), (80, 80, 80), 1)
+    for r in range(rows + 1):
+        _, y = xy(0, r)
+        cv2.line(img, (margin_px, y), (w - margin_px, y), (80, 80, 80), 1)
+
+    for r in range(rows):
+        for c in range(cols):
+            cell = cell_map.get((c, r))
+            if cell is None:
+                continue
+            walls = cell["walls"]
+            x0, y0 = xy(c, r + 1)
+            x1, y1 = xy(c + 1, r)
+            if walls["N"]:
+                cv2.line(img, (x0, y0), (x1, y0), (0, 0, 255), wall_th)
+            if walls["S"]:
+                cv2.line(img, (x0, y1), (x1, y1), (0, 0, 255), wall_th)
+            if walls["W"]:
+                cv2.line(img, (x0, y0), (x0, y1), (0, 0, 255), wall_th)
+            if walls["E"]:
+                cv2.line(img, (x1, y0), (x1, y1), (0, 0, 255), wall_th)
+            if (c, r) in ball_cells:
+                cx, cy = xy(c + 0.5, r + 0.5)
+                cv2.circle(img, (cx, cy), max(3, scale_px // 3), (0, 255, 255), -1)
+
+    return img
 
 
 def _scan_loop():
@@ -215,9 +405,16 @@ def _scan_loop():
                     output_json=None, output_preview=None, return_preview=True, balls=balls,
                     warped_data=warped_data, verbose=False)
                 preview_jpeg = _jpeg_bytes(result.pop("preview_image"))
+                global_cells, global_balls = _to_global(result["cells"], balls, CONFIG["grid"])
                 with STATE_LOCK:
                     STATE["latest_result"] = result
                     STATE["latest_balls"] = balls
+                    STATE["latest_result_global"] = {
+                        "maze_cols": CONFIG["grid"]["global_cols"],
+                        "maze_rows": CONFIG["grid"]["global_rows"],
+                        "cells": global_cells,
+                    }
+                    STATE["latest_balls_global"] = global_balls
                     STATE["latest_preview_jpeg"] = preview_jpeg
                     STATE["last_update"] = datetime.now().isoformat(timespec="seconds")
                     STATE["last_error"] = None
@@ -228,6 +425,34 @@ def _scan_loop():
             time.sleep(max(0.0, interval_sec - elapsed))
     finally:
         picam2.close()
+
+
+def _peer_sender_loop():
+    """
+    network.role: secondary 用。検出結果が更新されるたびに1号機へPOSTする。
+    1号機が見つかっていない/一時的に応答しない場合でも撮影ループ自体を止めたくないので、
+    専用スレッドで「その時点の最新の1件だけ」を送る(キューに溜めない)。
+    """
+    last_sent = None
+    while True:
+        with STATE_LOCK:
+            peer_addr = STATE["peer_addr"]
+            result_global = STATE["latest_result_global"]
+            balls_global = list(STATE["latest_balls_global"])
+            last_update = STATE["last_update"]
+        if peer_addr is not None and result_global is not None and last_update != last_sent:
+            try:
+                eiffel_net.post_json(peer_addr[0], peer_addr[1], "/peer/update", {
+                    "cells": result_global["cells"], "balls": balls_global,
+                    "last_update": last_update,
+                }, timeout=1.0)
+                last_sent = last_update
+                with STATE_LOCK:
+                    STATE["peer_send_error"] = None
+            except Exception as e:
+                with STATE_LOCK:
+                    STATE["peer_send_error"] = str(e)
+        time.sleep(0.05)
 
 
 def _start_scanning():
@@ -298,8 +523,10 @@ def index():
         return _page(f"""
 <div class="panel" style="color:#ff8; font-weight:bold;">
   壁上面(床から{plane_height_mm}mmの平面)の交点を、下に表示される順番通りにクリックしてください。
-  柱の頂部の角を狙う。原点(0,0)はカメラ直下(南西/スタート隅)。カメラは北東を向いているので、
-  画面左上方向に進むほど北(row増加)、画面右上方向に進むほど東(col増加)。
+  柱の頂部の角を狙う。原点(0,0)は自機のカメラ直下(自機から見た迷路の手前隅)。
+  画面左上方向に進むほどrow増加、画面右上方向に進むほどcol増加(自機のローカル座標系)。
+  ※2台構成の場合、このcol/rowは自機だけのローカル座標であり、eiffel.yamlのgrid設定で
+  グローバル座標に変換される。
 </div>
 <div class="panel">
   <span id="target" style="font-size:1.3em; font-weight:bold;"></span>
@@ -408,6 +635,63 @@ updateTarget();
 """)
 
     # mode == "scanning"
+    role = CONFIG["network"]["role"]
+    interval_ms = int(_scan_interval_sec() * 1000)
+
+    if role == "primary":
+        with STATE_LOCK:
+            peer = STATE["peer"]
+        peer_status = (f"2号機から受信中(最終受信 {peer['last_update']})" if peer["last_update"]
+                       else "2号機からの受信待ち...")
+        return _page(f"""
+<div class="panel"><p>{peer_status}</p></div>
+<div class="panel">
+  <p>統合結果(1号機+2号機、模式図):</p>
+  <img id="combined" src="/combined.jpg" style="max-width:90vw;">
+</div>
+<div class="panel">
+  <p>1号機カメラ映像:</p>
+  <img id="preview" src="/preview.jpg" style="max-width:60vw;">
+</div>
+<script>
+const combined = document.getElementById('combined');
+const preview = document.getElementById('preview');
+function refresh() {{
+  const t = Date.now();
+  combined.src = '/combined.jpg?t=' + t;
+  preview.src = '/preview.jpg?t=' + t;
+}}
+setInterval(refresh, {interval_ms});
+refresh();
+</script>
+""")
+
+    if role == "secondary":
+        with STATE_LOCK:
+            peer_addr = STATE["peer_addr"]
+            send_error = STATE["peer_send_error"]
+        if peer_addr:
+            conn_status = f"1号機に送信中 ({peer_addr[0]}:{peer_addr[1]})"
+        else:
+            conn_status = "1号機をzeroconfで探索中..."
+        if send_error:
+            conn_status += f"<br><small style='color:#f88'>直近の送信エラー: {send_error}</small>"
+        return _page(f"""
+<div class="panel"><p>{conn_status}</p></div>
+<div class="panel">
+  <img id="preview" src="/preview.jpg" style="max-width:90vw;">
+</div>
+<script>
+const preview = document.getElementById('preview');
+function refresh() {{
+  preview.src = '/preview.jpg?t=' + Date.now();
+}}
+setInterval(refresh, {interval_ms});
+refresh();
+</script>
+""")
+
+    # role == "standalone"
     return _page(f"""
 <div class="panel">
   <img id="preview" src="/preview.jpg" style="max-width:90vw;">
@@ -417,7 +701,7 @@ const preview = document.getElementById('preview');
 function refresh() {{
   preview.src = '/preview.jpg?t=' + Date.now();
 }}
-setInterval(refresh, {int(_scan_interval_sec() * 1000)});
+setInterval(refresh, {interval_ms});
 refresh();
 </script>
 """)
@@ -510,18 +794,79 @@ def preview_jpg():
     return Response(data, mimetype="image/jpeg")
 
 
+@app.route("/combined.jpg")
+def combined_jpg():
+    if CONFIG["network"]["role"] != "primary":
+        return Response(status=404)
+    return Response(_jpeg_bytes(_build_schematic(_combined_result())), mimetype="image/jpeg")
+
+
+@app.route("/peer/update", methods=["POST"])
+def peer_update():
+    """network.role: primary が2号機から検出結果(グローバル座標変換済み)を受け取る。"""
+    if CONFIG["network"]["role"] != "primary":
+        return jsonify(ok=False, error="このユニットは1号機(primary)ではありません"), 403
+    data = request.get_json(force=True, silent=True) or {}
+    cells = data.get("cells")
+    if cells is None:
+        return jsonify(ok=False, error="cellsがありません"), 400
+    with STATE_LOCK:
+        STATE["peer"] = {
+            "cells": cells,
+            "balls": data.get("balls", []),
+            "last_update": data.get("last_update"),
+        }
+    return jsonify(ok=True)
+
+
 @app.route("/status.json")
 def status_json():
+    role = CONFIG["network"]["role"]
     with STATE_LOCK:
         result = STATE["latest_result"]
         balls = STATE["latest_balls"]
         last_update = STATE["last_update"]
         last_error = STATE["last_error"]
     if result is None:
-        return jsonify(ready=False, last_error=last_error)
-    return jsonify(ready=True, last_update=last_update, last_error=last_error,
+        return jsonify(ready=False, last_error=last_error, role=role)
+    payload = dict(ready=True, last_update=last_update, last_error=last_error, role=role,
                     maze_cols=result["maze_cols"], maze_rows=result["maze_rows"],
                     threshold=result["threshold"], balls=balls, cells=result["cells"])
+    if role == "primary":
+        payload["combined"] = _combined_result()
+    elif role == "secondary":
+        with STATE_LOCK:
+            peer_addr = STATE["peer_addr"]
+            peer_send_error = STATE["peer_send_error"]
+        payload["peer_connected"] = peer_addr is not None
+        payload["peer_addr"] = f"{peer_addr[0]}:{peer_addr[1]}" if peer_addr else None
+        payload["peer_send_error"] = peer_send_error
+    return jsonify(payload)
+
+
+def _setup_network(role, service_type, port):
+    """
+    role に応じてzeroconfを起動する。戻り値のZeroconfインスタンスは、参照が切れると
+    公開/探索が止まってしまうため、呼び出し側(main())で変数に保持し続けること。
+    """
+    if role == "primary":
+        instance_name = f"eiffel-primary-{socket.gethostname()}"
+        zc = eiffel_net.advertise_primary(service_type, instance_name, port)
+        print(f"1号機として zeroconf に公開しました (service_type={service_type})")
+        return zc
+
+    if role == "secondary":
+        def on_found(ip, p):
+            with STATE_LOCK:
+                STATE["peer_addr"] = (ip, p)
+            print(f"1号機を発見しました: {ip}:{p}")
+
+        zc = eiffel_net.discover_primary(service_type, on_found)
+        print(f"2号機として1号機をzeroconfで探索中... (service_type={service_type})")
+        threading.Thread(target=_peer_sender_loop, daemon=True).start()
+        return zc
+
+    return None
 
 
 def main():
@@ -541,15 +886,20 @@ def main():
 
     cols, rows = CONFIG["maze"]["cols"], CONFIG["maze"]["rows"]
     host, port = CONFIG["server"]["host"], CONFIG["server"]["port"]
+    role = CONFIG["network"]["role"]
     STATE["cols"] = cols
     STATE["rows"] = rows
 
     print(f"設定ファイル: {args.config}")
-    print(f"迷路サイズ: {cols} x {rows}")
+    print(f"迷路サイズ: {cols} x {rows}  役割: {role}")
     print(f"スキャン: {CONFIG['scan']['fps']} FPS  "
           f"基準点: {len(CONFIG['calibration']['points'])}点 "
           f"(高さ {CONFIG['calibration']['plane_height_mm']}mm)")
     print(f"http://<このRaspberry Piのアドレス>:{port}/ をブラウザで開いてください。")
+
+    # zc_handle への参照は保持し続ける必要がある(GCされるとzeroconfの公開/探索が止まる)。
+    zc_handle = _setup_network(role, CONFIG["network"]["service_type"], port)  # noqa: F841
+
     # スキャン中はブラウザがプレビュー画像を待機なしで連続取得するため、リクエストごとの
     # アクセスログが大量に出て高速化の妨げになる。アクセスログだけ抑制する。
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
