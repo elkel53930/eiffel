@@ -7,6 +7,9 @@
      ブラウザ上で確認される。
   2. 「実行する」を選ぶと、撮影 -> 基準点クリック -> 保存、の流れでキャリブレーションを行う。
      「スキップ」を選ぶと、既存の maze_calib/homography.yaml をそのまま使う。
+     基準点は、OpenAI API(vision)による自動推定ボタンで入力することもできる(環境変数
+     OPENAI_API_KEY が必要。モデルは OPENAI_MODEL、既定 gpt-4o)。推定結果は画像上に
+     マーカーで表示されるだけで、人間が確認して保存ボタンを押すまで保存されない。
   3. キャリブレーション完了後(またはスキップ後)、設定したFPSで撮影を繰り返し、迷路の壁配置と
      ボール位置を更新し続ける。最新のプレビュー画像をブラウザでリアルタイムに確認できる。
 
@@ -36,6 +39,7 @@ import socket
 import threading
 import time
 from datetime import datetime
+from html import escape
 from pathlib import Path
 
 import cv2
@@ -43,6 +47,7 @@ import numpy as np
 import yaml
 from flask import Flask, jsonify, request, Response, redirect
 
+import eiffel_autocalib
 import eiffel_net
 import maze_scan
 
@@ -260,6 +265,13 @@ STATE = {
     "peer_send_error": None,
 }
 
+# カメラは同時に1か所からしか開けない。撮影・スキャン開始/停止はこのロックを取って行う。
+# STATE_LOCK と両方取る場合は必ず CAMERA_LOCK を先に取ること(スキャンスレッドは
+# STATE_LOCK を使うので、STATE_LOCK を持ったままスレッドの終了を待つとデッドロックする)。
+CAMERA_LOCK = threading.Lock()
+SCAN = {"thread": None, "stop": None}  # CAMERA_LOCK で保護する
+SCAN_STOP_TIMEOUT_SEC = 15
+
 
 def _jpeg_bytes(img):
     ok, buf = cv2.imencode(".jpg", img)
@@ -381,16 +393,13 @@ def _build_schematic(combined, scale_px=60, margin_px=24):
     return img
 
 
-def _scan_loop():
+def _scan_loop(stop):
     # カメラは1回だけ起動して使い回す(毎フレーム開き直すとAE/AWB待ちの1秒がフレームごとに
     # かかってしまう上、以前は close() 忘れでカメラ状態が壊れる不具合もあった)。
     picam2 = maze_scan.open_camera()
     interval_sec = _scan_interval_sec()
     try:
-        while True:
-            with STATE_LOCK:
-                if STATE["mode"] != "scanning":
-                    return
+        while not stop.is_set():
             t0 = time.monotonic()
             try:
                 img = picam2.capture_array()
@@ -422,7 +431,7 @@ def _scan_loop():
                 with STATE_LOCK:
                     STATE["last_error"] = str(e)
             elapsed = time.monotonic() - t0
-            time.sleep(max(0.0, interval_sec - elapsed))
+            stop.wait(max(0.0, interval_sec - elapsed))
     finally:
         picam2.close()
 
@@ -456,8 +465,31 @@ def _peer_sender_loop():
 
 
 def _start_scanning():
-    STATE["mode"] = "scanning"
-    threading.Thread(target=_scan_loop, daemon=True).start()
+    """スキャンを開始する(既に動いていれば何もしない)。CAMERA_LOCK を取って呼ぶこと。"""
+    with STATE_LOCK:
+        STATE["mode"] = "scanning"
+    if SCAN["thread"] is not None and SCAN["thread"].is_alive():
+        return
+    stop = threading.Event()
+    thread = threading.Thread(target=_scan_loop, args=(stop,), daemon=True)
+    SCAN["thread"], SCAN["stop"] = thread, stop
+    thread.start()
+
+
+def _stop_scanning():
+    """
+    スキャンを止め、カメラが解放されるまで待つ。CAMERA_LOCK を取って呼ぶこと。
+    時間内に止まらなければ、スキャンを続行させたまま RuntimeError を送出する。
+    """
+    thread = SCAN["thread"]
+    if thread is None:
+        return
+    SCAN["stop"].set()
+    thread.join(SCAN_STOP_TIMEOUT_SEC)
+    if thread.is_alive():
+        SCAN["stop"].clear()
+        raise RuntimeError("スキャンを停止できませんでした")
+    SCAN["thread"] = SCAN["stop"] = None
 
 
 def _page(body):
@@ -520,6 +552,10 @@ def index():
     if mode == "calibrate":
         seq_json = json.dumps(CONFIG["calibration"]["points"])
         plane_height_mm = CONFIG["calibration"]["plane_height_mm"]
+        has_key = bool(eiffel_autocalib.api_key())
+        auto_disabled = "" if has_key else "disabled"
+        auto_note = "" if has_key else \
+            "<small style='color:#f88'>OPENAI_API_KEY が未設定のため自動推定は使えません。</small>"
         # 画面上の左右で説明すると、設置向きが変わるユニットごとに逆になり取り違えやすい
         # (実機で誤クリックが発生した)。壁の名前で直接指示する(南壁は1号機/2号機とも
         # 迷路全体の南端で共通、これをrow=0・col可変の基準とする)。
@@ -535,6 +571,15 @@ def index():
 </div>
 <div class="panel">
   <span id="target" style="font-size:1.3em; font-weight:bold;"></span>
+</div>
+<div class="panel">
+  <button id="autoBtn" {auto_disabled}>OpenAIで自動推定</button>
+  {auto_note}
+  <span id="autoStatus"></span>
+  <span id="autoChoice" hidden>
+    <button id="retryBtn">再試行</button>
+    <button id="manualBtn">手動でクリックする</button>
+  </span>
 </div>
 <div class="panel">
   <button id="undoBtn">直前を取り消す</button>
@@ -556,6 +601,7 @@ const canvas = document.getElementById('overlay');
 const ctx = canvas.getContext('2d');
 let points = [];
 let scale = 1;
+let estimating = false;  // 自動推定の応答待ち。この間は手動操作と保存を受け付けない
 
 function sizeCanvas() {{
   canvas.width = img.clientWidth;
@@ -575,8 +621,9 @@ function updateTarget() {{
     targetEl.textContent = `次にクリック: (col=${{c}}, row=${{r}})  [${{points.length + 1}}/${{sequence.length}}]`;
     saveBtn.disabled = true;
   }} else {{
-    targetEl.textContent = `全ての点をクリックしました (${{sequence.length}}/${{sequence.length}})`;
-    saveBtn.disabled = false;
+    targetEl.textContent = `全ての点が揃いました (${{sequence.length}}/${{sequence.length}})。` +
+      'マーカーの位置を確認してから保存してください';
+    saveBtn.disabled = estimating;
   }}
 }}
 
@@ -610,7 +657,7 @@ function renderTable() {{
 }}
 
 canvas.addEventListener('click', (ev) => {{
-  if (points.length >= sequence.length) return;
+  if (estimating || points.length >= sequence.length) return;
   const rect = canvas.getBoundingClientRect();
   const dx = ev.clientX - rect.left;
   const dy = ev.clientY - rect.top;
@@ -625,6 +672,43 @@ document.getElementById('undoBtn').addEventListener('click', () => {{
 document.getElementById('clearBtn').addEventListener('click', () => {{
   points = []; redraw(); renderTable(); updateTarget();
 }});
+
+function setEstimating(on) {{
+  estimating = on;
+  ['autoBtn', 'undoBtn', 'clearBtn'].forEach(id => {{
+    document.getElementById(id).disabled = on;
+  }});
+  updateTarget();
+}}
+async function autoEstimate() {{
+  const statusEl = document.getElementById('autoStatus');
+  const choiceEl = document.getElementById('autoChoice');
+  choiceEl.hidden = true;
+  statusEl.style.color = '';
+  statusEl.textContent = '推定中... (最大1分ほどかかります)';
+  setEstimating(true);
+  try {{
+    const d = await (await fetch('/calibration/auto', {{method: 'POST'}})).json();
+    if (!d.ok) throw new Error(d.error);
+    points = d.points;
+    redraw(); renderTable();
+    statusEl.textContent = '推定しました(未保存)。ずれている場合は再試行か手動クリックを選んでください。';
+  }} catch (e) {{
+    statusEl.style.color = '#f88';
+    statusEl.textContent = '自動推定に失敗しました: ' + e.message;
+  }} finally {{
+    setEstimating(false);
+    choiceEl.hidden = false;
+  }}
+}}
+document.getElementById('autoBtn').addEventListener('click', autoEstimate);
+document.getElementById('retryBtn').addEventListener('click', autoEstimate);
+document.getElementById('manualBtn').addEventListener('click', () => {{
+  points = []; redraw(); renderTable(); updateTarget();
+  document.getElementById('autoChoice').hidden = true;
+  document.getElementById('autoStatus').textContent = '';
+}});
+
 document.getElementById('saveBtn').addEventListener('click', () => {{
   fetch('/calibration/save', {{
     method: 'POST',
@@ -714,13 +798,26 @@ refresh();
 
 @app.route("/calibration/start", methods=["POST"])
 def calibration_start():
-    img = maze_scan.capture_photo()
-    undistorted = maze_scan._undistort(img, INTRINSICS_PATH)
-    CALIB_IMAGE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(CALIB_IMAGE_PATH), undistorted)
-    with STATE_LOCK:
-        STATE["calib_jpeg"] = _jpeg_bytes(undistorted)
-        STATE["mode"] = "calibrate"
+    with CAMERA_LOCK:
+        with STATE_LOCK:
+            was_scanning = STATE["mode"] == "scanning"
+        try:
+            # スキャンスレッドがカメラを開いたままだと撮影できないので、先に解放させる。
+            _stop_scanning()
+            img = maze_scan.capture_photo()
+            undistorted = maze_scan._undistort(img, INTRINSICS_PATH)
+            calib_jpeg = _jpeg_bytes(undistorted)
+        except (Exception, SystemExit) as e:  # _undistort は SystemExit を送出することがある
+            app.logger.exception("キャリブレーション用の撮影に失敗しました")
+            if was_scanning:
+                _start_scanning()
+            return _page(f"<p style='color:#f88'>撮影に失敗しました: {escape(str(e))}</p>"
+                         "<a class='button' href='/'>戻る</a>"), 500
+        CALIB_IMAGE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(CALIB_IMAGE_PATH), undistorted)
+        with STATE_LOCK:
+            STATE["calib_jpeg"] = calib_jpeg
+            STATE["mode"] = "calibrate"
     return redirect("/")
 
 
@@ -728,9 +825,27 @@ def calibration_start():
 def calibration_skip():
     if not HOMOGRAPHY_PATH.exists():
         return redirect("/")
-    with STATE_LOCK:
+    with CAMERA_LOCK:
         _start_scanning()
     return redirect("/")
+
+
+@app.route("/calibration/auto", methods=["POST"])
+def calibration_auto():
+    """基準点をOpenAI APIで推定して返す。保存はしない(保存は /calibration/save だけが行う)。"""
+    with STATE_LOCK:
+        mode = STATE["mode"]
+        data = STATE["calib_jpeg"]
+    if mode != "calibrate" or data is None:
+        return jsonify(ok=False, error="キャリブレーション中ではありません"), 409
+    img = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    try:
+        points = eiffel_autocalib.estimate_points(
+            img, CONFIG["calibration"]["points"], CONFIG["calibration"]["plane_height_mm"],
+            mirrored=CONFIG["grid"]["col_direction"] == -1)
+    except eiffel_autocalib.AutoCalibError as e:
+        return jsonify(ok=False, error=str(e)), 502
+    return jsonify(ok=True, points=points)
 
 
 @app.route("/calibration/image")
@@ -739,7 +854,8 @@ def calibration_image():
         data = STATE["calib_jpeg"]
     if data is None:
         return Response(status=404)
-    return Response(data, mimetype="image/jpeg")
+    # 撮り直しても同じURLなので、古い画像がブラウザに残らないようにする。
+    return Response(data, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.route("/calibration/save", methods=["POST"])
@@ -785,7 +901,7 @@ def calibration_save():
     fs.write("max_reproj_error_grid_units", float(errs.max()))
     fs.release()
 
-    with STATE_LOCK:
+    with CAMERA_LOCK:
         _start_scanning()
     return jsonify(ok=True)
 
