@@ -6,7 +6,7 @@ OpenAI API(vision)によるキャリブレーション基準点の自動推定�
 
     estimate_points(...) : 推定結果 [{col, row, px, py}, ...] を基準点と同じ順序で返す。
 
-APIキーは環境変数 OPENAI_API_KEY、モデルは OPENAI_MODEL(既定 gpt-4o)で指定する。
+APIキーは環境変数 OPENAI_API_KEY、モデルは OPENAI_MODEL(既定 gpt-4o-mini)で指定する。
 標準ライブラリとOpenCVだけで動く(openaiパッケージは不要)。
 """
 
@@ -20,7 +20,7 @@ import urllib.request
 
 import cv2
 
-DEFAULT_MODEL = "gpt-4o"
+DEFAULT_MODEL = "gpt-4o-mini"
 OPENAI_URL = "https://api.openai.com/v1/chat/completions"
 TIMEOUT_SEC = 60
 

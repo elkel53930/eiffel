@@ -66,7 +66,7 @@ class EstimateTest(unittest.TestCase):
         url, headers, body = self.sent()
         self.assertEqual(url, ac.OPENAI_URL)
         self.assertEqual(headers["Authorization"], "Bearer sk-test")
-        self.assertEqual(body["model"], "gpt-4o")
+        self.assertEqual(body["model"], "gpt-4o-mini")
         text, image = body["messages"][0]["content"]
         self.assertIn(f"幅{SENT_W}px、高さ{SENT_H}px", text["text"])
         self.assertIn("[0,2], [0,4], [2,0], [4,4]", text["text"])
