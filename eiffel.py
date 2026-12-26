@@ -310,11 +310,31 @@ def _to_global(cells, balls, grid_cfg):
     return global_cells, global_balls
 
 
+def _local_rule_walls():
+    """競技ルールで決まっている壁(maze_scan.rule_walls())を、自機のローカル座標で返す。"""
+    cols, rows = CONFIG["maze"]["cols"], CONFIG["maze"]["rows"]
+    if CONFIG["network"]["role"] == "standalone":  # gridは無視し、自機のmazeを迷路全体とみなす
+        return maze_scan.rule_walls(cols, rows)
+
+    grid_cfg = CONFIG["grid"]
+    origin, direction = grid_cfg["col_origin"], grid_cfg["col_direction"]
+    local = {}
+    for (kind, gcol, row), wall in maze_scan.rule_walls(
+            grid_cfg["global_cols"], grid_cfg["global_rows"]).items():
+        col = direction * (gcol - origin)
+        if kind == "v" and direction == -1:
+            col += 1  # 東西反転では、グローバルの西辺がローカルの東辺(=次の列の西辺)になる
+        if 0 <= col < cols + (kind == "v"):
+            local[(kind, col, row)] = wall
+    return local
+
+
 def _combined_result():
     """
     network.role: primary 用。自機(グローバル変換済み)と2号機から届いたデータを
     (col, row)で合成し、grid.global_cols x global_rows全体のcells/ballsを返す。
     どちらからも届いていないマスは「未検出」として壁なし/walls_valid全falseで埋める。
+    ただし競技ルールで決まっている壁は、検出結果や受信の有無によらず常にルール通りにする。
     """
     grid_cfg = CONFIG["grid"]
     gcols, grows = grid_cfg["global_cols"], grid_cfg["global_rows"]
@@ -340,6 +360,7 @@ def _combined_result():
                 cell = {"col": c, "row": r, "walls": dict(empty_walls),
                          "walls_valid": dict(empty_walls)}
             cells.append(cell)
+    cells = maze_scan.apply_fixed_walls(cells, maze_scan.rule_walls(gcols, grows))
 
     return {"maze_cols": gcols, "maze_rows": grows, "cells": cells,
             "balls": own_balls + peer_balls, "peer_last_update": peer_last_update}
@@ -398,6 +419,7 @@ def _scan_loop(stop):
     # かかってしまう上、以前は close() 忘れでカメラ状態が壊れる不具合もあった)。
     picam2 = maze_scan.open_camera()
     interval_sec = _scan_interval_sec()
+    fixed_walls = _local_rule_walls()
     try:
         while not stop.is_set():
             t0 = time.monotonic()
@@ -412,7 +434,7 @@ def _scan_loop(stop):
                 result = maze_scan.detect_maze(
                     img, calib_path=INTRINSICS_PATH, homography_path=HOMOGRAPHY_PATH,
                     output_json=None, output_preview=None, return_preview=True, balls=balls,
-                    warped_data=warped_data, verbose=False)
+                    warped_data=warped_data, verbose=False, fixed_walls=fixed_walls)
                 preview_jpeg = _jpeg_bytes(result.pop("preview_image"))
                 global_cells, global_balls = _to_global(result["cells"], balls, CONFIG["grid"])
                 with STATE_LOCK:

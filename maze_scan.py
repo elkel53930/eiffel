@@ -67,6 +67,46 @@ def capture_photo(save_path=None):
     return img
 
 
+def rule_walls(cols, rows):
+    """
+    競技ルールで決まっている壁の有無を、迷路全体(cols x rows)の座標で返す。
+    戻り値: {(kind, col, row): bool}。キーの意味はdetect_maze()のエッジと同じで、
+    ("h", c, r)はマス(c, r)の南辺、("v", c, r)はマス(c, r)の西辺。
+    壁は隣り合うマスで共有されるため、辺単位で持てば両側のマスで矛盾しない。
+
+    - 迷路の外周は必ず壁
+    - 16x8の迷路では、四隅のマスは東西が壁で、南北は外周側だけが壁(内側は開いている)
+    """
+    fixed = {}
+    for c in range(cols):
+        fixed[("h", c, 0)] = fixed[("h", c, rows)] = True
+    for r in range(rows):
+        fixed[("v", 0, r)] = fixed[("v", cols, r)] = True
+
+    if (cols, rows) == (16, 8):
+        for c in (0, cols - 1):
+            for r in (0, rows - 1):
+                fixed[("v", c, r)] = fixed[("v", c + 1, r)] = True
+            fixed[("h", c, 1)] = False         # 南端のマスの北辺
+            fixed[("h", c, rows - 1)] = False  # 北端のマスの南辺
+    return fixed
+
+
+def apply_fixed_walls(cells, fixed_walls):
+    """cellsのうちfixed_wallsにある辺をその値で上書きした、新しいリストを返す(入力は変更しない)。"""
+    out = []
+    for cell in cells:
+        c, r = cell["col"], cell["row"]
+        walls, valid = dict(cell["walls"]), dict(cell["walls_valid"])
+        for side, key in (("S", ("h", c, r)), ("N", ("h", c, r + 1)),
+                          ("W", ("v", c, r)), ("E", ("v", c + 1, r))):
+            if key in fixed_walls:
+                walls[side] = fixed_walls[key]
+                valid[side] = True
+        out.append({**cell, "walls": walls, "walls_valid": valid})
+    return out
+
+
 def detect_maze(image,
                  calib_path=CALIB_DIR / "camera_intrinsics.yaml",
                  homography_path=CALIB_DIR / "homography.yaml",
@@ -75,7 +115,7 @@ def detect_maze(image,
                  scale_px_per_cell=150, margin_cells=0.3,
                  band_frac=0.3, band_thickness_px=24, percentile=80,
                  threshold=None, balls=None, return_preview=False, warped_data=None,
-                 verbose=True):
+                 verbose=True, fixed_walls=None):
     """
     迷路画像から壁配置を検出する。imageはファイルパス(str/Path)、またはcapture_photo()が
     返すようなBGR ndarrayのどちらでもよい。
@@ -94,6 +134,9 @@ def detect_maze(image,
 
     verbose: Falseにすると、エッジ数/しきい値/ASCIIアートなどのprint出力を抑制する
     (高フレームレートで連続実行する用途では、毎フレームの標準出力自体がボトルネックになるため)。
+
+    fixed_walls: {(kind, col, row): bool}(この画像のローカル座標)。検出結果によらず壁の有無が
+    決まっている辺を指定すると、その値で上書きし、撮影範囲外でも判定可能(valid)として扱う。
 
     戻り値: dict(maze_cols, maze_rows, threshold, cells=[
         {col, row, walls:{N,E,S,W}(bool), walls_valid:{N,E,S,W}(bool)}, ...],
@@ -163,6 +206,13 @@ def detect_maze(image,
             print(f"警告: {len(invalid_edges)}件のエッジが撮影範囲外(判定不能、壁なし扱い)です:")
             for e in invalid_edges:
                 print(f"  {e['kind']} col={e['col']} row={e['row']}")
+
+    # しきい値は実測値だけから決めたいので、上書きは判定が済んだ後に行う。
+    for e in edges:
+        key = (e["kind"], e["col"], e["row"])
+        if fixed_walls and key in fixed_walls:
+            e["wall"] = fixed_walls[key]
+            e["valid"] = True
 
     h_wall = {(e["col"], e["row"]): e["wall"] for e in edges if e["kind"] == "h"}
     v_wall = {(e["col"], e["row"]): e["wall"] for e in edges if e["kind"] == "v"}
