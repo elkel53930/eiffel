@@ -225,4 +225,6 @@ maze_calib/reference_points.json
 maze_calib/homography.yaml
 maze_calib/homography_preview.jpg
 maze_calib/walls.json
+maze_calib/walls_lock.json
+maze_calib/walls_lock.json.tmp
 maze_calib/walls_preview.jpg

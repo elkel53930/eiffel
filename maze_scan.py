@@ -92,14 +92,58 @@ def rule_walls(cols, rows):
     return fixed
 
 
+def cell_edges(col, row):
+    """マス(col, row)の各辺に対応するエッジのキーを返す(キーの意味はrule_walls()と同じ)。"""
+    return {"S": ("h", col, row), "N": ("h", col, row + 1),
+            "W": ("v", col, row), "E": ("v", col + 1, row)}
+
+
+def all_edges(cols, rows):
+    """cols x rowsの迷路に含まれるすべてのエッジのキーを返す。"""
+    return {key for c in range(cols) for r in range(rows) for key in cell_edges(c, r).values()}
+
+
+def vote_walls(frames_by_unit, cols, rows):
+    """
+    複数フレームの検出結果の多数決で、全エッジの壁の有無を決める。
+
+    frames_by_unit: ユニットごとの [フレームごとのcells, ...] のリスト(座標は迷路全体のもの)。
+    戻り値: (walls, unresolved)。wallsは{(kind, col, row): bool}、unresolvedは決められなかった
+    エッジのリスト(どのユニットでも過半数のフレームで検出できていない、または同数で割れた)。
+    """
+    votes = {}
+    seen = set()
+    for frames in frames_by_unit:
+        unit_votes = {}
+        for cells in frames:
+            frame = {}  # 1つの辺は両側のマスに現れるので、1フレーム1票にまとめる
+            for cell in cells:
+                for side, key in cell_edges(cell["col"], cell["row"]).items():
+                    if cell["walls_valid"][side]:
+                        frame[key] = cell["walls"][side]
+            for key, wall in frame.items():
+                unit_votes.setdefault(key, []).append(wall)
+        for key, values in unit_votes.items():
+            votes.setdefault(key, []).extend(values)
+            if len(values) * 2 > len(frames):
+                seen.add(key)
+
+    walls, unresolved = {}, []
+    for key in sorted(all_edges(cols, rows)):
+        values = votes.get(key, [])
+        if key not in seen or sum(values) * 2 == len(values):
+            unresolved.append(key)
+        else:
+            walls[key] = sum(values) * 2 > len(values)
+    return walls, unresolved
+
+
 def apply_fixed_walls(cells, fixed_walls):
     """cellsのうちfixed_wallsにある辺をその値で上書きした、新しいリストを返す(入力は変更しない)。"""
     out = []
     for cell in cells:
-        c, r = cell["col"], cell["row"]
         walls, valid = dict(cell["walls"]), dict(cell["walls_valid"])
-        for side, key in (("S", ("h", c, r)), ("N", ("h", c, r + 1)),
-                          ("W", ("v", c, r)), ("E", ("v", c + 1, r))):
+        for side, key in cell_edges(cell["col"], cell["row"]).items():
             if key in fixed_walls:
                 walls[side] = fixed_walls[key]
                 valid[side] = True

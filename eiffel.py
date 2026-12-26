@@ -19,6 +19,10 @@
   network/grid セクションで設定する(network.role: primary/secondary、grid: 自機のローカル
   座標がグローバル座標のどこに対応するか)。2台はzeroconf(mDNS)で互いを見つけ、2号機は
   検出結果をHTTPで1号機に送信し、1号機がグローバル座標に統合してブラウザに表示する。
+  壁固定モード: 走行中の機体の陰や振動による壁の誤検出を防ぐため、壁を固定してボール位置だけを
+  更新できる。スキャン中の画面のボタン、または POST /walls/lock・/walls/unlock で切り替える。
+  固定する壁は複数フレームの多数決で決め、maze_calib/walls_lock.json に保存して再起動後も復元する。
+  2台構成では1号機で操作し、2号機は検出結果の送信時の応答を通じて1号機の固定状態に追従する。
   1台だけで運用する場合は network.role: standalone (既定) のままでよい。
   role: primary/secondary を使う場合は pip install zeroconf が必要。
 
@@ -38,6 +42,7 @@ import logging
 import socket
 import threading
 import time
+import uuid
 from datetime import datetime
 from html import escape
 from pathlib import Path
@@ -56,6 +61,11 @@ INTRINSICS_PATH = CALIB_DIR / "camera_intrinsics.yaml"
 HOMOGRAPHY_PATH = CALIB_DIR / "homography.yaml"
 REFERENCE_POINTS_PATH = CALIB_DIR / "reference_points.json"
 CALIB_IMAGE_PATH = CALIB_DIR / "undistorted" / "eiffel_calib.jpg"
+WALLS_LOCK_PATH = CALIB_DIR / "walls_lock.json"
+
+LOCK_VOTE_FRAMES = 15      # 壁を固定するときに多数決を取るフレーム数(ユニットごと)
+LOCK_TIMEOUT_SEC = 30      # 上記のフレームが揃うのを待つ上限
+PEER_STALE_SEC = 3.0       # 2号機からこの時間受信がなければ、そのボール位置を使わない
 
 DEFAULT_CONFIG_PATH = Path(__file__).parent / "eiffel.yaml"
 
@@ -258,8 +268,14 @@ STATE = {
     "latest_balls_global": [],
     "last_update": None,
     "last_error": None,
+    "frame_seq": 0,           # 検出が成功するたびに増える(last_updateは秒単位なので更新検知に使えない)
+    # 壁固定モード。固定中は {"id", "locked_at", "edges"}(edgesは迷路全体の座標)、解除中はNone
+    "walls_lock": None,
+    # 固定のための多数決を集計中のとき {"own": [cells, ...], "peer": [...]}
+    "walls_vote": None,
     # --- network.role: primary のときだけ使う(2号機から届いた最新データ) ---
-    "peer": {"cells": None, "balls": [], "last_update": None},
+    # receivedは受信時刻(time.monotonic())。途切れたことの判定に使う
+    "peer": {"cells": None, "balls": [], "last_update": None, "received": None},
     # --- network.role: secondary のときだけ使う(zeroconfで見つけた1号機のアドレス) ---
     "peer_addr": None,
     "peer_send_error": None,
@@ -310,17 +326,23 @@ def _to_global(cells, balls, grid_cfg):
     return global_cells, global_balls
 
 
-def _local_rule_walls():
-    """競技ルールで決まっている壁(maze_scan.rule_walls())を、自機のローカル座標で返す。"""
-    cols, rows = CONFIG["maze"]["cols"], CONFIG["maze"]["rows"]
-    if CONFIG["network"]["role"] == "standalone":  # gridは無視し、自機のmazeを迷路全体とみなす
-        return maze_scan.rule_walls(cols, rows)
+def _whole_size():
+    """迷路全体のマス数(cols, rows)。standaloneではgridを無視し、自機のmazeを迷路全体とみなす。"""
+    if CONFIG["network"]["role"] == "standalone":
+        return CONFIG["maze"]["cols"], CONFIG["maze"]["rows"]
+    return CONFIG["grid"]["global_cols"], CONFIG["grid"]["global_rows"]
+
+
+def _to_local_edges(edges):
+    """迷路全体の座標の {(kind, col, row): bool} を、自機のローカル座標に変換する(範囲外は除く)。"""
+    if CONFIG["network"]["role"] == "standalone":
+        return dict(edges)
+    cols = CONFIG["maze"]["cols"]
 
     grid_cfg = CONFIG["grid"]
     origin, direction = grid_cfg["col_origin"], grid_cfg["col_direction"]
     local = {}
-    for (kind, gcol, row), wall in maze_scan.rule_walls(
-            grid_cfg["global_cols"], grid_cfg["global_rows"]).items():
+    for (kind, gcol, row), wall in edges.items():
         col = direction * (gcol - origin)
         if kind == "v" and direction == -1:
             col += 1  # 東西反転では、グローバルの西辺がローカルの東辺(=次の列の西辺)になる
@@ -329,12 +351,134 @@ def _local_rule_walls():
     return local
 
 
+def _local_rule_walls():
+    """競技ルールで決まっている壁(maze_scan.rule_walls())を、自機のローカル座標で返す。"""
+    return _to_local_edges(maze_scan.rule_walls(*_whole_size()))
+
+
+class WallsLockError(Exception):
+    """壁を固定できないときに送出する。"""
+
+
+# 固定/解除の操作を1つずつ行うためのロック。STATE_LOCKと両方取る場合は必ずこちらを先に取ること。
+WALLS_LOCK_MUTEX = threading.Lock()
+
+
+def _lock_to_json(lock):
+    cols, rows = _whole_size()
+    return {"id": lock["id"], "locked_at": lock["locked_at"], "maze_cols": cols, "maze_rows": rows,
+            "edges": [[*key, wall] for key, wall in sorted(lock["edges"].items())]}
+
+
+def _lock_from_json(data):
+    """_lock_to_json()の逆変換。今の迷路サイズの全エッジが揃っていなければValueErrorを送出する。"""
+    try:
+        edges = {(kind, col, row): wall for kind, col, row, wall in data["edges"]}
+        lock = {"id": data["id"], "locked_at": data["locked_at"], "edges": edges}
+    except (KeyError, TypeError, ValueError) as e:
+        raise ValueError(f"壁の固定データの形式が不正です: {e!r}") from e
+    if set(edges) != maze_scan.all_edges(*_whole_size()) \
+            or not all(isinstance(wall, bool) for wall in edges.values()):
+        raise ValueError("壁の固定データが今の迷路サイズと一致しません")
+    return lock
+
+
+def _set_walls_lock(lock):
+    """固定状態を保存してから切り替える(lock=Noneで解除)。WALLS_LOCK_MUTEXを取って呼ぶこと。"""
+    if lock is None:
+        WALLS_LOCK_PATH.unlink(missing_ok=True)
+    else:
+        # 書き込み中に電源が切れても壊れたファイルが残らないよう、書き終えてから置き換える。
+        tmp = WALLS_LOCK_PATH.with_name(WALLS_LOCK_PATH.name + ".tmp")
+        tmp.write_text(json.dumps(_lock_to_json(lock)))
+        tmp.replace(WALLS_LOCK_PATH)
+    with STATE_LOCK:
+        STATE["walls_lock"] = lock
+
+
+def _restore_walls_lock():
+    """起動時に、保存されている固定状態を復元する。"""
+    if not WALLS_LOCK_PATH.exists():
+        return
+    try:
+        lock = _lock_from_json(json.loads(WALLS_LOCK_PATH.read_text()))
+    except (OSError, ValueError) as e:
+        print(f"警告: 壁の固定状態を復元できません(固定なしで起動します): {e}")
+        return
+    with STATE_LOCK:
+        STATE["walls_lock"] = lock
+    print(f"壁の固定状態を復元しました(固定時刻 {lock['locked_at']})")
+
+
+def _describe_edge(key):
+    kind, col, row = key
+    return f"({col},{row})の{'南' if kind == 'h' else '西'}"
+
+
+def _lock_walls():
+    """複数フレームの多数決で壁を決めて固定する。WALLS_LOCK_MUTEXを取って呼ぶこと。"""
+    units = {"own": "自機"}
+    if CONFIG["network"]["role"] == "primary":
+        units["peer"] = "2号機"
+    with STATE_LOCK:
+        if STATE["walls_lock"] is not None:
+            raise WallsLockError("既に固定中です。取り直す場合は先に解除してください")
+        if STATE["mode"] != "scanning":
+            raise WallsLockError("スキャン中ではありません")
+        vote = STATE["walls_vote"] = {unit: [] for unit in units}
+    deadline = time.monotonic() + LOCK_TIMEOUT_SEC
+    try:
+        while True:
+            with STATE_LOCK:
+                frames = {unit: vote[unit][:LOCK_VOTE_FRAMES] for unit in units}
+            short = [unit for unit in units if len(frames[unit]) < LOCK_VOTE_FRAMES]
+            if not short:
+                break
+            if time.monotonic() > deadline:
+                raise WallsLockError("検出結果が揃いませんでした: " + ", ".join(
+                    f"{units[u]} {len(frames[u])}/{LOCK_VOTE_FRAMES}フレーム" for u in short))
+            time.sleep(0.05)
+    finally:
+        with STATE_LOCK:
+            STATE["walls_vote"] = None
+
+    cols, rows = _whole_size()
+    rule = maze_scan.rule_walls(cols, rows)
+    edges, unresolved = maze_scan.vote_walls(list(frames.values()), cols, rows)
+    unresolved = [key for key in unresolved if key not in rule]
+    if unresolved:
+        raise WallsLockError("壁の有無を決められない辺があります: "
+                             + ", ".join(_describe_edge(key) for key in unresolved))
+    edges.update(rule)
+    lock = {"id": uuid.uuid4().hex, "locked_at": datetime.now().isoformat(timespec="seconds"),
+            "edges": edges}
+    _set_walls_lock(lock)
+    return lock
+
+
+def _follow_primary_lock(reply):
+    """network.role: secondary 用。1号機の応答に含まれる固定状態に、自機の固定状態を合わせる。"""
+    if "walls_lock_id" not in reply:
+        return  # 壁固定モードに対応していない1号機
+    with WALLS_LOCK_MUTEX:
+        with STATE_LOCK:
+            current = STATE["walls_lock"]
+        if reply["walls_lock_id"] == (current["id"] if current else None):
+            return
+        if reply["walls_lock_id"] is None:
+            _set_walls_lock(None)
+        elif reply.get("walls_lock"):
+            _set_walls_lock(_lock_from_json(reply["walls_lock"]))
+
+
 def _combined_result():
     """
     network.role: primary 用。自機(グローバル変換済み)と2号機から届いたデータを
     (col, row)で合成し、grid.global_cols x global_rows全体のcells/ballsを返す。
     どちらからも届いていないマスは「未検出」として壁なし/walls_valid全falseで埋める。
     ただし競技ルールで決まっている壁は、検出結果や受信の有無によらず常にルール通りにする。
+    壁の固定中は、すべての壁を固定した値にする。
+    2号機からの受信が途切れたとき(peer_stale)は、古いボール位置を含めない。
     """
     grid_cfg = CONFIG["grid"]
     gcols, grows = grid_cfg["global_cols"], grid_cfg["global_rows"]
@@ -346,6 +490,11 @@ def _combined_result():
         peer_cells = peer["cells"] or []
         peer_balls = list(peer["balls"] or [])
         peer_last_update = peer["last_update"]
+        received = peer.get("received")
+        lock = STATE["walls_lock"]
+    peer_stale = received is None or time.monotonic() - received > PEER_STALE_SEC
+    if peer_stale:
+        peer_balls = []
 
     cell_map = {(c["col"], c["row"]): c for c in own_cells}
     for c in peer_cells:
@@ -360,10 +509,12 @@ def _combined_result():
                 cell = {"col": c, "row": r, "walls": dict(empty_walls),
                          "walls_valid": dict(empty_walls)}
             cells.append(cell)
-    cells = maze_scan.apply_fixed_walls(cells, maze_scan.rule_walls(gcols, grows))
+    fixed = lock["edges"] if lock else maze_scan.rule_walls(gcols, grows)
+    cells = maze_scan.apply_fixed_walls(cells, fixed)
 
     return {"maze_cols": gcols, "maze_rows": grows, "cells": cells,
-            "balls": own_balls + peer_balls, "peer_last_update": peer_last_update}
+            "balls": own_balls + peer_balls, "peer_last_update": peer_last_update,
+            "peer_stale": peer_stale}
 
 
 def _build_schematic(combined, scale_px=60, margin_px=24):
@@ -419,11 +570,14 @@ def _scan_loop(stop):
     # かかってしまう上、以前は close() 忘れでカメラ状態が壊れる不具合もあった)。
     picam2 = maze_scan.open_camera()
     interval_sec = _scan_interval_sec()
-    fixed_walls = _local_rule_walls()
+    rule_walls = _local_rule_walls()
     try:
         while not stop.is_set():
             t0 = time.monotonic()
             try:
+                with STATE_LOCK:
+                    lock = STATE["walls_lock"]
+                fixed_walls = _to_local_edges(lock["edges"]) if lock else rule_walls
                 img = picam2.capture_array()
                 # 壁検出とボール検出は独立したロジックだが、俯瞰変換(remap)は同じものを
                 # 使い回せるので1回だけ計算する。
@@ -444,7 +598,14 @@ def _scan_loop(stop):
                         "maze_cols": CONFIG["grid"]["global_cols"],
                         "maze_rows": CONFIG["grid"]["global_rows"],
                         "cells": global_cells,
+                        "walls_lock_id": lock["id"] if lock else None,
                     }
+                    STATE["frame_seq"] += 1
+                    if STATE["walls_vote"] is not None and lock is None:
+                        # standaloneではローカル座標がそのまま迷路全体の座標になる
+                        STATE["walls_vote"]["own"].append(
+                            result["cells"] if CONFIG["network"]["role"] == "standalone"
+                            else global_cells)
                     STATE["latest_balls_global"] = global_balls
                     STATE["latest_preview_jpeg"] = preview_jpeg
                     STATE["last_update"] = datetime.now().isoformat(timespec="seconds")
@@ -471,13 +632,19 @@ def _peer_sender_loop():
             result_global = STATE["latest_result_global"]
             balls_global = list(STATE["latest_balls_global"])
             last_update = STATE["last_update"]
-        if peer_addr is not None and result_global is not None and last_update != last_sent:
+            seq = STATE["frame_seq"]
+            lock = STATE["walls_lock"]
+        if peer_addr is not None and result_global is not None and seq != last_sent:
             try:
-                eiffel_net.post_json(peer_addr[0], peer_addr[1], "/peer/update", {
+                reply = eiffel_net.post_json(peer_addr[0], peer_addr[1], "/peer/update", {
                     "cells": result_global["cells"], "balls": balls_global,
                     "last_update": last_update,
+                    # cellsを検出したときの固定状態と、今の固定状態(1号機と違えば応答で届く)
+                    "cells_lock_id": result_global["walls_lock_id"],
+                    "walls_lock_id": lock["id"] if lock else None,
                 }, timeout=1.0)
-                last_sent = last_update
+                last_sent = seq
+                _follow_primary_lock(reply)
                 with STATE_LOCK:
                     STATE["peer_send_error"] = None
             except Exception as e:
@@ -512,6 +679,44 @@ def _stop_scanning():
         SCAN["stop"].clear()
         raise RuntimeError("スキャンを停止できませんでした")
     SCAN["thread"] = SCAN["stop"] = None
+
+
+def _walls_lock_panel():
+    """壁固定モードの状態と切り替えボタン。secondaryでは状態だけを表示する。"""
+    with STATE_LOCK:
+        lock = STATE["walls_lock"]
+    status = f"固定中({lock['locked_at']} に固定)。ボール位置だけを更新しています" if lock \
+        else "固定していません(毎フレーム検出)"
+    if CONFIG["network"]["role"] == "secondary":
+        return f'<div class="panel">壁: {status}<br><small>切り替えは1号機の画面で行います。</small></div>'
+    if lock:
+        action, label, note = "unlock", "壁の固定を解除", "迷路を組み替えたら、解除して固定し直してください。"
+    else:
+        action, label, note = "lock", "壁を固定", "機体や手が映像に写っていないことを確認してから押してください。"
+    return f"""
+<div class="panel">
+  壁: {status}<br>
+  <button id="wallsBtn">{label}</button> <small>{note}</small>
+  <span id="wallsStatus"></span>
+</div>
+<script>
+document.getElementById('wallsBtn').addEventListener('click', async (ev) => {{
+  const statusEl = document.getElementById('wallsStatus');
+  ev.target.disabled = true;
+  statusEl.style.color = '';
+  statusEl.textContent = '処理中... (最大{LOCK_TIMEOUT_SEC}秒ほどかかります)';
+  try {{
+    const d = await (await fetch('/walls/{action}', {{method: 'POST'}})).json();
+    if (!d.ok) throw new Error(d.error);
+    window.location.reload();
+  }} catch (e) {{
+    statusEl.style.color = '#f88';
+    statusEl.textContent = 'エラー: ' + e.message;
+    ev.target.disabled = false;
+  }}
+}});
+</script>
+"""
 
 
 def _page(body):
@@ -756,6 +961,7 @@ updateTarget();
                        else "2号機からの受信待ち...")
         return _page(f"""
 <div class="panel"><p>{peer_status}</p></div>
+{_walls_lock_panel()}
 <div class="panel">
   <p>統合結果(1号機+2号機、模式図):</p>
   <img id="combined" src="/combined.jpg" style="max-width:90vw;">
@@ -789,6 +995,7 @@ refresh();
             conn_status += f"<br><small style='color:#f88'>直近の送信エラー: {send_error}</small>"
         return _page(f"""
 <div class="panel"><p>{conn_status}</p></div>
+{_walls_lock_panel()}
 <div class="panel">
   <img id="preview" src="/preview.jpg" style="max-width:90vw;">
 </div>
@@ -804,6 +1011,7 @@ refresh();
 
     # role == "standalone"
     return _page(f"""
+{_walls_lock_panel()}
 <div class="panel">
   <img id="preview" src="/preview.jpg" style="max-width:90vw;">
 </div>
@@ -958,8 +1166,45 @@ def peer_update():
             "cells": cells,
             "balls": data.get("balls", []),
             "last_update": data.get("last_update"),
+            "received": time.monotonic(),
         }
-    return jsonify(ok=True)
+        # 固定した値で上書き済みのcellsは、多数決に使わない。
+        if STATE["walls_vote"] is not None and data.get("cells_lock_id") is None:
+            STATE["walls_vote"]["peer"].append(cells)
+        lock = STATE["walls_lock"]
+    reply = {"ok": True, "walls_lock_id": lock["id"] if lock else None}
+    if lock and data.get("walls_lock_id") != lock["id"]:
+        reply["walls_lock"] = _lock_to_json(lock)
+    return jsonify(reply)
+
+
+def _change_walls_lock(change):
+    if CONFIG["network"]["role"] == "secondary":
+        return jsonify(ok=False, error="壁の固定/解除は1号機で行ってください"), 409
+    if not WALLS_LOCK_MUTEX.acquire(blocking=False):
+        return jsonify(ok=False, error="壁の固定/解除を処理中です"), 409
+    try:
+        lock = change()
+    except WallsLockError as e:
+        return jsonify(ok=False, error=str(e)), 409
+    except OSError as e:
+        return jsonify(ok=False, error=f"固定状態を保存できませんでした: {e}"), 500
+    finally:
+        WALLS_LOCK_MUTEX.release()
+    return jsonify(ok=True, walls_locked=lock is not None,
+                   walls_locked_at=lock["locked_at"] if lock else None)
+
+
+@app.route("/walls/lock", methods=["POST"])
+def walls_lock():
+    """壁を固定する。多数決に必要なフレームが揃うまで応答を返さない。"""
+    return _change_walls_lock(_lock_walls)
+
+
+@app.route("/walls/unlock", methods=["POST"])
+def walls_unlock():
+    """壁の固定を解除する(固定していなければ何も変わらない)。"""
+    return _change_walls_lock(lambda: _set_walls_lock(None))
 
 
 @app.route("/status.json")
@@ -970,11 +1215,17 @@ def status_json():
         balls = STATE["latest_balls"]
         last_update = STATE["last_update"]
         last_error = STATE["last_error"]
+        lock = STATE["walls_lock"]
+    lock_info = {"walls_locked": lock is not None,
+                 "walls_locked_at": lock["locked_at"] if lock else None}
     if result is None:
-        return jsonify(ready=False, last_error=last_error, role=role)
+        return jsonify(ready=False, last_error=last_error, role=role, **lock_info)
+    cells = result["cells"]
+    if lock:  # 固定した直後の、まだ固定前の検出結果が残っている間も固定した壁を返す
+        cells = maze_scan.apply_fixed_walls(cells, _to_local_edges(lock["edges"]))
     payload = dict(ready=True, last_update=last_update, last_error=last_error, role=role,
                     maze_cols=result["maze_cols"], maze_rows=result["maze_rows"],
-                    threshold=result["threshold"], balls=balls, cells=result["cells"])
+                    threshold=result["threshold"], balls=balls, cells=cells, **lock_info)
     if role == "primary":
         payload["combined"] = _combined_result()
     elif role == "secondary":
@@ -1032,6 +1283,7 @@ def main():
     role = CONFIG["network"]["role"]
     STATE["cols"] = cols
     STATE["rows"] = rows
+    _restore_walls_lock()
 
     print(f"設定ファイル: {args.config}")
     print(f"迷路サイズ: {cols} x {rows}  役割: {role}")

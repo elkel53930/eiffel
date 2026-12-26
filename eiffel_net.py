@@ -86,10 +86,10 @@ def discover_primary(service_type, on_found):
 
 
 def post_json(ip, port, path, obj, timeout=1.0):
-    """標準ライブラリだけでJSONをPOSTする。失敗時は例外を送出する。"""
+    """標準ライブラリだけでJSONをPOSTし、応答のJSONを返す。失敗時は例外を送出する。"""
     data = json.dumps(obj).encode("utf-8")
     req = urllib.request.Request(
         f"http://{ip}:{port}{path}", data=data,
         headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.status
+        return json.loads(resp.read())
