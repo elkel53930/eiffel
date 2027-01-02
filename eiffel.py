@@ -1223,7 +1223,7 @@ def status_json():
     cells = result["cells"]
     if lock:  # 固定した直後の、まだ固定前の検出結果が残っている間も固定した壁を返す
         cells = maze_scan.apply_fixed_walls(cells, _to_local_edges(lock["edges"]))
-    payload = dict(ready=True, last_update=last_update, last_error=last_error, role=role,
+    payload = dict(ready=True, frame_seq=STATE["frame_seq"], last_update=last_update, last_error=last_error, role=role,
                     maze_cols=result["maze_cols"], maze_rows=result["maze_rows"],
                     threshold=result["threshold"], balls=balls, cells=cells, **lock_info)
     if role == "primary":
